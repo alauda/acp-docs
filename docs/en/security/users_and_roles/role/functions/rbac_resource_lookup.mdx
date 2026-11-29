@@ -1,0 +1,183 @@
+---
+weight: 20
+---
+
+# Find Kubernetes Resources for ACP Features
+
+When writing a custom `Role`, `ClusterRole`, or `RoleTemplate`, the hardest step is usually knowing **which `apiGroups`, `resources`, and scope** correspond to a page or button in the ACP web console. You do not need to guess—use the three discovery methods and the verified reference tables below.
+
+## Three Ways to Discover Required Resources
+
+### Method 1: Inspect Built-in and Extension ClusterRoles (Most Reliable)
+
+Every built-in Platform Role aggregates rules from installed Extensions and platform charts. You can inspect those `ClusterRole` objects directly on the cluster to copy exact `apiGroups`, `resources`, and `verbs`.
+
+```bash
+# 1. List ClusterRoles aggregated into a built-in role (e.g., Developers)
+kubectl get clusterrole -l rbac.cpaas.io/aggregate-to-namespace-developer=true
+
+# 2. Filter by scope (business-ns, cluster, system-ns, project-ns, kube-public)
+kubectl get clusterrole \
+  -l rbac.cpaas.io/aggregate-to-namespace-developer=true,rbac.cpaas.io/aggregate-to-scope-business-ns=true
+
+# 3. Inspect a specific Extension ClusterRole to see its exact RBAC rules
+kubectl get clusterrole cpaas:acp-business:acp-app:business-ns:view -o yaml
+```
+
+To inspect every rule currently aggregated into a built-in role for a given scope, read the generated aggregated `ClusterRole`:
+
+```bash
+# Business namespace rules for Developers
+kubectl get clusterrole cpaas:namespace-developer -o yaml
+
+# Cluster-scoped rules for Developers (views, projects, namespaces, etc.)
+kubectl get clusterrole cpaas:namespace-developer:cluster -o yaml
+```
+
+### Method 2: Query the Cluster API Catalog (`kubectl api-resources`)
+
+Use `kubectl api-resources` on the target cluster to look up exact plural resource names, API groups, and whether a resource is namespaced:
+
+```bash
+kubectl api-resources | grep -iE 'gateway|alert|helm|route|virtualmachine'
+```
+
+How to read the output:
+
+- **APIVERSION** before the `/` is the `apiGroup` (for example, `gateway.networking.k8s.io/v1` → `apiGroups: ["gateway.networking.k8s.io"]`). If there is **no `/`** (such as `v1`), the resource belongs to the core group → `apiGroups: [""]`.
+- **NAME** is the exact plural string for `resources`.
+- **NAMESPACED**: `true` means it can live in a `Role` or a namespace-scoped `RoleTemplate` scope (`business-ns`, `system-ns`, `project-ns`, `kube-public`); `false` means it requires a `ClusterRole` or `scope: cluster`.
+
+### Method 3: Capture the Exact Request in Browser DevTools (Works for Any Extension)
+
+If an Extension or third-party Operator does not have an obvious `ClusterRole` name, let the web console tell you:
+
+1. Sign in as a **Platform Administrator** and open the target page in the ACP web console.
+2. Open browser DevTools (`F12`) → **Network** tab, and filter by `/kubernetes/`.
+3. Trigger the action you want to permit (open a list, click a detail view, or submit an edit).
+4. Inspect the request URL and HTTP method:
+
+| URL Pattern | `apiGroups` | `resources` | ACP Scope |
+| --- | --- | --- | --- |
+| `/kubernetes/<cluster>/api/v1/namespaces/<business-ns>/<resource>` | `[""]` | `["<resource>"]` | `business-ns` |
+| `/kubernetes/<cluster>/apis/<group>/<version>/namespaces/<business-ns>/<resource>` | `["<group>"]` | `["<resource>"]` | `business-ns` |
+| `/kubernetes/<cluster>/apis/<group>/<version>/namespaces/cpaas-system/<resource>` | `["<group>"]` | `["<resource>"]` | `system-ns` |
+| `/kubernetes/<cluster>/apis/<group>/<version>/namespaces/<project-ns>/<resource>` | `["<group>"]` | `["<resource>"]` | `project-ns` |
+| `/kubernetes/<cluster>/apis/<group>/<version>/<resource>` (no `/namespaces/`) | `["<group>"]` | `["<resource>"]` | `cluster` |
+
+Map the HTTP method to Kubernetes verbs: `GET` (list/single) → `list`/`get`, `GET?watch=true` → `watch`, `POST` → `create`, `PUT` → `update`, `PATCH` → `patch`, `DELETE` → `delete`.
+
+## Quick-Reference: Common ACP Features to Kubernetes RBAC
+
+Use this table as a starting point for the most common workload, networking, storage, application, and observability permissions.
+
+### Business Namespace Resources (`Role` or `scope: business-ns`)
+
+| ACP Feature / UI Area | `apiGroups` | `resources` | Notes |
+| --- | --- | --- | --- |
+| **Workloads** (Deployments, StatefulSets, DaemonSets, ReplicaSets) | `["apps"]` | `["deployments", "deployments/scale", "deployments/status", "statefulsets", "statefulsets/scale", "daemonsets", "replicasets"]` | Include `/scale` if users can change replica counts |
+| **Jobs & CronJobs** | `["batch"]` | `["jobs", "jobs/status", "cronjobs", "cronjobs/status"]` | |
+| **Pods & Events** | `[""]` | `["pods", "pods/status", "events"]` | Core API group is `""` |
+| **Pod Logs** | `[""]` | `["pods/log", "pods/status"]` | Read-only verbs (`get`, `list`, `watch`) are sufficient |
+| **Pod Exec / Terminal / Port-Forward** | `[""]` | `["pods/exec", "pods/attach", "pods/portforward"]` | High privilege; omit for read-only roles |
+| **ConfigMaps** | `[""]` | `["configmaps"]` | |
+| **Secrets** | `[""]` | `["secrets"]` | Sensitive; omit when restricting credential exposure |
+| **ServiceAccounts** | `[""]` | `["serviceaccounts"]` | |
+| **Quotas & LimitRanges** | `[""]` | `["resourcequotas", "limitranges"]` | Usually read-only for Developers |
+| **Services & Endpoints** | `[""]` | `["services", "services/status", "endpoints"]` | |
+| **Ingresses & NetworkPolicies** | `["networking.k8s.io"]` | `["ingresses", "ingresses/status", "networkpolicies"]` | |
+| **Gateway API Routes & Gateways** | `["gateway.networking.k8s.io"]` | `["gateways", "httproutes", "grpcroutes", "tcproutes", "tlsroutes", "udproutes", "referencegrants"]` | Installed by `alauda-gatewayapi-plugin` |
+| **PersistentVolumeClaims** | `[""]` | `["persistentvolumeclaims", "persistentvolumeclaims/status"]` | |
+| **VolumeSnapshots** | `["snapshot.storage.k8s.io"]` | `["volumesnapshots"]` | |
+| **Applications & Helm Releases** | `["app.k8s.io"]`<br />`["app.alauda.io"]` | `["applications"]`<br />`["helmrequests", "helmrequests/status", "charts", "releases"]` | |
+| **Horizontal Pod Autoscalers** | `["autoscaling"]` | `["horizontalpodautoscalers"]` | |
+| **Monitoring Rules & ServiceMonitors** | `["monitoring.coreos.com"]` | `["prometheusrules", "servicemonitors", "podmonitors"]` | |
+| **Namespace Logs & Events** | `["logging.alauda.io"]`<br />`["events.alauda.io"]` | `["logs"]`<br />`["events"]` | Read-only (`get`, `list`, `watch`) |
+| **Namespace Audit Records** | `["aiops.alauda.io"]` | `["namespaceaudits"]` | Read-only (`get`, `list`, `watch`) |
+| **Namespace RoleBindings** | `["rbac.authorization.k8s.io"]` | `["roles", "rolebindings"]` | Grant only to namespace administrators |
+
+### Cluster-Scoped Reference Resources (`ClusterRole` or `scope: cluster`)
+
+Many namespace screens read cluster-scoped catalog resources (for example, to populate dropdowns when creating a PVC, Ingress, or Gateway):
+
+| Purpose in Console | `apiGroups` | `resources` | Typical Verbs |
+| --- | --- | --- | --- |
+| View namespaces and cluster topology | `[""]` | `["namespaces", "nodes", "persistentvolumes"]` | `get`, `list`, `watch` |
+| Select StorageClasses for PVCs | `["storage.k8s.io"]` | `["storageclasses"]` | `get`, `list`, `watch` |
+| Select IngressClasses / GatewayClasses | `["networking.k8s.io"]`<br />`["gateway.networking.k8s.io"]` | `["ingressclasses"]`<br />`["gatewayclasses"]` | `get`, `list`, `watch` |
+| View Subnets / Domains / Load Balancers | `["kubeovn.io"]`<br />`["crd.alauda.io"]` | `["subnets", "ips", "provider-networks", "vlans"]`<br />`["domains"]` | `get`, `list`, `watch` |
+
+## Minimal Console Visibility Rule Set (For Custom RoleTemplates)
+
+If you build a standalone custom `RoleTemplate` using native `ClusterRole` aggregation (without copying a legacy `FunctionResource` template), the ACP web console needs a small baseline of read-only rules so the user can open the Container Platform view, switch projects/clusters, and load navigation menus.
+
+### 1. Required `cluster` Scope Rules
+
+Include these rules in your role's `scope: cluster` `ClusterRole`:
+
+```yaml
+rules:
+  # Console view entry (use acp-userview for Container Platform; add projectview/platformview if needed)
+  - apiGroups: ["auth.alauda.io"]
+    resources: ["views"]
+    resourceNames: ["acp-userview"]
+    verbs: ["get", "list", "watch"]
+  # Project, cluster, and namespace navigation
+  - apiGroups: ["auth.alauda.io"]
+    resources: ["projects", "projectbindings", "projectquotas"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  # Product metadata and feature gates required by the console shell
+  - apiGroups: ["portal.alauda.io"]
+    resources: ["alaudaproducts"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["product.alauda.io"]
+    resources: ["acp", "productbases"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["alauda.io"]
+    resources: ["clusteralaudafeaturegates", "productentries"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cluster.alauda.io"]
+    resources: ["clustermodules", "clusterviews", "clusterviews/nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["infrastructure.alauda.io"]
+    resources: ["features"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["platform.tkestack.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list", "watch"]
+```
+
+The web console filters `projects` and `namespaces` by the user's `UserBinding` records; to apply the same tenant filtering to direct `kubectl` queries, enable [ACP API Refiner](../../../security_and_compliance/api_security/intro.mdx).
+
+Available console view `resourceNames` under `auth.alauda.io/views`:
+
+- `acp-userview` — Container Platform view
+- `projectview` — Project Management view
+- `platformview` — Platform Management view (also requires `product.alauda.io/productbases`)
+- `devops-userview` — DevOps view
+- `asm-userview` — Service Mesh view
+- `dataservices-userview` — Data Services view
+- `containersecurityview` — Container Security view
+
+### 2. Required `system-ns` (`cpaas-system`) Rules
+
+Include these read-only rules in your role's `scope: system-ns` `ClusterRole` so the console can read cluster registrations, feature gates, and custom navigation settings:
+
+```yaml
+rules:
+  - apiGroups: ["alauda.io"]
+    resources: ["alaudafeaturegates"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["clusterregistry.k8s.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["custom-navconfig-acp", "custom-navconfig-project", "custom-navconfig-platform"]
+    verbs: ["get", "list", "watch"]
+```
+
+For a complete working custom `RoleTemplate` that combines these minimal console rules with read-only workload rules (and excludes `secrets`), see [Create Custom Platform Roles (RoleTemplate)](./custom_platform_role.mdx#recipe-b-minimal-read-only-developer-from-scratch).

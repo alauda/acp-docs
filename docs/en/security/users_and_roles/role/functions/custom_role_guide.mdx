@@ -1,0 +1,186 @@
+---
+weight: 10
+---
+
+# Create Custom Roles
+
+Starting from ACP 4.2, Extension permissions are declared as native Kubernetes `ClusterRole` objects inside each Extension chart or Operator rather than in a centralized checkbox catalog. Because permissions are now native Kubernetes RBAC, choosing the right approach up front avoids unnecessary complexity.
+
+## Choose Your Approach
+
+Use this decision table to pick the simplest path that satisfies your requirement:
+
+| What You Want to Achieve | Recommended Path | Effort | Works in Web Console? |
+| --- | --- | --- | --- |
+| **Add permissions** to a built-in role (for example, let a Developer manage a third-party CRD or extra resource) | Keep the built-in Platform Role + create a native **Kubernetes `Role` or `ClusterRole`** and bind it to the user/group | Low | Yes (console views come from the Platform Role) |
+| **Grant API / `kubectl`-only permissions** inside one cluster (for example, CI/CD, troubleshooting, or read-only workload inspection) | Create a native **Kubernetes `Role` or `ClusterRole`** + `RoleBinding` / `ClusterRoleBinding` | Low | API / `kubectl` only (no project view without a Platform Role) |
+| **Remove permissions** from a built-in role for web console users (for example, Developers without `secrets` or `pods/exec`), or **sync a custom role across all clusters** | **Clone and modify** a built-in Platform Role (`RoleTemplate`), or build a custom allowlist `RoleTemplate` | Medium | Yes (reuses built-in console views) |
+
+- For the first two cases, continue with this guide.
+- For the third case, start with [Clone and Modify a Built-in Role](./custom_platform_role.mdx#recipe-a-clone-and-modify-a-built-in-role-recommended) in [Create Custom Platform Roles (RoleTemplate)](./custom_platform_role.mdx).
+- If you are unsure which `apiGroups` or `resources` correspond to an ACP feature, see [Find Kubernetes Resources for ACP Features](./rbac_resource_lookup.mdx).
+
+## Five-Minute Kubernetes RBAC Primer
+
+If you are new to Kubernetes RBAC, four objects and three rule fields cover almost every task:
+
+- **What permissions are allowed (the role):**
+  - `Role`: Grants permissions inside **one specific namespace**.
+  - `ClusterRole`: Grants permissions **cluster-wide**, or acts as a **reusable namespace template** when referenced by a `RoleBinding`.
+- **Who gets the role and where (the binding):**
+  - `RoleBinding`: Grants a `Role` or `ClusterRole` to users, groups, or ServiceAccounts **only inside the binding's namespace**.
+  - `ClusterRoleBinding`: Grants a `ClusterRole` **across the entire cluster**.
+
+Each entry in `rules` specifies three required fields (plus optional `resourceNames`):
+
+| Field | What It Means | Common Examples |
+| --- | --- | --- |
+| `apiGroups` | The API group owning the resource. **Core Kubernetes objects use an empty string `""`**, not `"v1"`. | `""` (`pods`, `services`, `configmaps`, `secrets`), `"apps"` (`deployments`, `statefulsets`), `"batch"` (`jobs`, `cronjobs`) |
+| `resources` | Lowercase plural resource names. Subresources use `<resource>/<subresource>`. | `"pods"`, `"pods/log"`, `"pods/exec"`, `"deployments"`, `"deployments/scale"` |
+| `verbs` | Operations allowed on those resources. | Read-only: `["get", "list", "watch"]`<br />Read/write: `["get", "list", "watch", "create", "update", "patch", "delete"]` |
+
+:::caution Avoid wildcard (`*`) rules
+Avoid setting `apiGroups: ["*"]`, `resources: ["*"]`, or `verbs: ["*"]` in custom roles. Wildcards automatically grant access to sensitive subresources (such as `pods/exec` and `secrets`) and to any new CustomResourceDefinitions installed in the future.
+:::
+
+## Prerequisites
+
+- You hold a Platform Role that can manage Kubernetes Roles and RoleBindings in the target cluster (for example, **Platform Administrator** or **Cluster Administrator**).
+- The target cluster is selected in the cluster switcher, and any target namespace already exists.
+
+## Recipe 1: Extend a Built-in Role (Additive Pattern)
+
+**Scenario:** A user already has the built-in **Developers** Platform Role in namespace `app-prod` on a workload cluster, and also needs read/write access to a custom resource (`certificates.cert-manager.io`) in that namespace.
+
+Because Kubernetes RBAC is additive, you do **not** need to recreate the Developers role. Keep their existing Platform Role and add one focused `Role` + `RoleBinding`.
+
+### Step 1: Create the Role in the Web Console
+
+1. In the left navigation bar, click **Users** > **Kubernetes Roles**.
+2. Select the target cluster in the cluster switcher.
+3. Click **Create Role**.
+4. In the YAML editor dialog, replace the sample manifest with the `Role` below (or apply it directly with `kubectl apply -f` on the target cluster), then click **Create**:
+
+   ```yaml
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: Role
+   metadata:
+     name: cert-manager-editor
+     namespace: app-prod
+   rules:
+     - apiGroups: ["cert-manager.io"]
+       resources: ["certificates", "certificaterequests"]
+       verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+   ```
+
+### Step 2: Bind the Role to the User or Group
+
+1. Open `cert-manager-editor` from **Users** > **Kubernetes Roles** and switch to the **Role Bindings** tab (or open **Users** > **Users**, select the user, open **Kubernetes Roles**, and pick the target cluster).
+2. Click **Create Role Binding**, enter a binding name, choose **Role Bindings** and namespace `app-prod`, select **Users** (`alice@example.com`), and click **Confirm**—or apply the YAML below with `kubectl apply -f` (use YAML for `ServiceAccount` subjects):
+
+   ```yaml
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: RoleBinding
+   metadata:
+     name: cert-manager-editor-alice
+     namespace: app-prod
+   subjects:
+     - kind: User
+       name: alice@example.com
+       apiGroup: rbac.authorization.k8s.io
+   roleRef:
+     apiGroup: rbac.authorization.k8s.io
+     kind: Role
+     name: cert-manager-editor
+   ```
+
+The user immediately keeps all **Developers** console capabilities and gains `cert-manager.io` access inside `app-prod`.
+
+## Recipe 2: Reusable Read-Only Role Without Secrets (ClusterRole + RoleBinding)
+
+**Scenario:** An on-call engineer needs `kubectl` / API read access to workloads, Services, ConfigMaps, Events, and Pod logs across several namespaces—without access to `secrets` or `pods/exec`.
+
+Following the Kubernetes best practice, define the rules **once** in a `ClusterRole`, then bind it per namespace using `RoleBinding` objects.
+
+### Step 1: Create the Reusable ClusterRole
+
+On the **Kubernetes Roles** page (or with `kubectl apply` on the target cluster), create a `ClusterRole`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: custom-workload-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "pods/status", "services", "endpoints", "configmaps", "events", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch"]
+```
+
+Notice what is intentionally omitted: `secrets` and `pods/exec`.
+
+### Step 2: Bind It Only to Allowed Namespaces
+
+Create a `RoleBinding` in each namespace the engineer should inspect (here, `app-prod`):
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: custom-workload-reader-bob
+  namespace: app-prod
+subjects:
+  - kind: User
+    name: bob@example.com
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: custom-workload-reader
+```
+
+Because a `RoleBinding` is namespace-scoped, referencing the `ClusterRole` grants permissions **only inside `app-prod`**, not cluster-wide.
+
+:::note Need this role to work in the web console too?
+If `bob@example.com` holds no Platform Role, this binding works for `kubectl` and direct API calls, but the web console will not show any project or namespace list. To create a restricted role that also opens projects in the web console and syncs across clusters, follow [Create Custom Platform Roles (RoleTemplate)](./custom_platform_role.mdx).
+:::
+
+## Verify Effective Permissions
+
+Always verify the actual outcome from the target user's perspective with `kubectl auth can-i --as` on the target cluster:
+
+```bash
+# Confirm allowed actions return "yes"
+kubectl auth can-i get deployments -n app-prod --as=bob@example.com
+kubectl auth can-i get pods --subresource=log -n app-prod --as=bob@example.com
+
+# Confirm excluded actions return "no"
+kubectl auth can-i get secrets -n app-prod --as=bob@example.com
+kubectl auth can-i create pods --subresource=exec -n app-prod --as=bob@example.com
+
+# List all effective permissions for the user in that namespace
+kubectl auth can-i --list -n app-prod --as=bob@example.com
+```
+
+:::note Checking Group bindings
+When testing a binding that targets a `Group` subject, include `--as-group=<group-name>` alongside `--as=<user>`.
+:::
+
+## Common Issues and Fixes
+
+| Symptom | Most Likely Cause | Fix |
+| --- | --- | --- |
+| `kubectl auth can-i` returns `yes`, but the user sees no projects or menus in the web console | The user has only a native `RoleBinding`/`ClusterRoleBinding` and no Platform Role (`UserBinding`) | Assign a built-in Platform Role and stack your custom Role, or author a custom [RoleTemplate](./custom_platform_role.mdx) that includes minimal console view rules |
+| Rules for `pods`, `services`, `configmaps`, or `secrets` do not work | `apiGroups` was set to `["v1"]` instead of `[""]` | Change `apiGroups` to `[""]` for core Kubernetes resources |
+| User can view Pods, but cannot read logs or open a container terminal | Missing subresource permission | Explicitly add `"pods/log"` (read) or `"pods/exec"` (`create`, `get`) to `resources` |
+| User receives `Forbidden` when creating a Role or RoleBinding | Kubernetes privilege escalation prevention blocks granting permissions the operator does not hold | Perform the operation as an account that already holds the granted permissions (or has `bind`/`escalate` rights) |
+| Custom role works on one cluster, not on other workload clusters | Native `Role`/`ClusterRole` objects are local to a single cluster | Repeat the manifest on each cluster (for example via GitOps), or use a [RoleTemplate](./custom_platform_role.mdx) for platform-wide sync |

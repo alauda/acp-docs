@@ -1,0 +1,126 @@
+---
+weight: 40
+---
+
+# Manage Roles and Role Bindings
+
+Use this guide to view and assign **Platform Roles** (`RoleTemplate` + `UserBinding`), edit or delete **Kubernetes Roles** (`Role` / `ClusterRole`), and manage native `RoleBinding` and `ClusterRoleBinding` assignments.
+
+## Manage Platform Roles
+
+### View Platform Roles
+
+Built-in Platform Roles are read-only in the console; custom `RoleTemplate` objects created on the `global` cluster also appear in this list.
+
+1. In the left navigation bar, click **Users** > **Platform Roles**.
+2. Filter or locate a role by **Role Type** (`Platform`, `Cluster`, `Project`, or `Namespace`).
+3. Click a role name to open its detail page and inspect its **Detail** (read-only YAML) or **Members** tab.
+
+### Assign a Platform Role via Console
+
+You can assign a Platform Role from either the role page or the user/group page:
+
+- **From a role:** Open **Users** > **Platform Roles**, click the role name, switch to the **Members** tab, click **Import Member**, and select the target users and scopes.
+- **From a user or group:** Open **Users** > **Users** (or **User Groups**), open the **Platform Roles** tab, click **Add Role**, choose the role and scope (`Cluster`, `Project`, or `Namespace`), and save.
+
+:::note
+- Built-in **Cluster Administrator** cannot be assigned for the `global` cluster.
+- Users cannot add or remove roles for their own account.
+:::
+
+### Assign a Platform Role via `UserBinding` YAML (Automation / GitOps)
+
+On the `global` cluster, you can create a `UserBinding` (`auth.alauda.io/v1`) directly. The mutating webhook automatically populates legacy metadata labels (such as the user email hash) from `spec`.
+
+**Example: Grant a custom namespace-level role to a user**
+
+```yaml
+apiVersion: auth.alauda.io/v1
+kind: UserBinding
+metadata:
+  name: readonly-developer-alice-app-prod
+spec:
+  roleRef: readonly-developer
+  scope: namespace
+  subjects:
+    - kind: User
+      name: alice@example.com
+  constraint:
+    - cluster: <workload-cluster-name>
+      project: <project-name>
+      namespace: app-prod
+```
+
+Field rules by `spec.scope`:
+
+| `spec.scope` | Required `spec.constraint` Fields |
+| --- | --- |
+| `platform` | Omit `constraint` |
+| `cluster` | `cluster` (workload cluster name; cannot be `global`) |
+| `project` | `project` |
+| `namespace` | `cluster`, `project`, and `namespace` |
+
+Verify that projection succeeded on every target cluster:
+
+```bash
+kubectl get userbinding readonly-developer-alice-app-prod \
+  -o jsonpath='Phase: {.status.phase}{"\n"}Ready: {.status.delegationClusters.ready}{"\n"}'
+```
+
+`Phase` should report `Success` and `Ready` should be `true`.
+
+:::note Updating or applying a `UserBinding`
+Once projection completes (`auth.cpaas.io/delegation.authorized`), **any** update by a non-ServiceAccount user—including re-running `kubectl apply`—is rejected; delete and recreate the `UserBinding` instead (ServiceAccount GitOps controllers are exempt). Creating a `UserBinding` directly via `kubectl` also skips the API's role-existence check, so always confirm `status.phase: Success`.
+:::
+
+## Manage Kubernetes Roles
+
+### Update a Kubernetes Role
+
+1. Navigate to **Users** > **Kubernetes Roles** and select the target cluster.
+2. Locate the role, click its overflow menu (`...`), and select **Update**.
+3. Edit `rules`, labels, or annotations in the YAML dialog and click **Update**.
+4. Click the role name and open **Role Bindings** to verify existing subjects should still receive the updated permissions.
+
+:::warning
+Editing a `Role` or `ClusterRole` immediately affects every `RoleBinding` and `ClusterRoleBinding` that references it.
+:::
+
+### Delete a Kubernetes Role
+
+1. On the **Kubernetes Roles** list, click the overflow menu (`...`) next to the role.
+2. Select **Delete** and confirm.
+3. Clean up any `RoleBinding` or `ClusterRoleBinding` objects that referenced the deleted role.
+
+## Manage RoleBindings and ClusterRoleBindings
+
+### From a Role
+
+1. Open a `Role` or `ClusterRole` from **Users** > **Kubernetes Roles**.
+2. Switch to the **Role Bindings** tab to search existing bindings, click **Create Role Binding** to add a new binding, or delete an existing binding.
+
+### From a User or User Group
+
+1. Open **Users** > **Users** (or **User Groups**) and select the target entry.
+2. Switch to the **Kubernetes Roles** tab and select a cluster.
+3. Click **Create Role Binding** to bind an existing `Role` or `ClusterRole` (or remove an existing native binding).
+
+## Protected Platform-Generated Objects
+
+`RoleBinding`, `ClusterRoleBinding`, and `ClusterRole` objects created by `RoleTemplate` or `UserBinding` carry management labels (`auth.cpaas.io/roletemplate` or `auth.cpaas.io/userbinding.name`) and are protected by admission webhooks:
+
+- You cannot delete a platform-generated binding from the **Kubernetes Roles** page or with `kubectl delete rolebinding/clusterrolebinding`. Remove the corresponding **Platform Role** (`UserBinding`) instead.
+- You cannot delete a `RoleTemplate`-generated `ClusterRole` directly. Delete the owning `RoleTemplate` instead.
+
+## Troubleshooting Delegated Grant Failures
+
+When you assign a Platform Role, `auth-controller2` initially creates the underlying `RoleBinding` and `ClusterRoleBinding` objects **as the operator who created the `UserBinding`** (delegated projection). This enforces Kubernetes privilege escalation prevention: you cannot grant permissions that you do not hold yourself on the target cluster.
+
+If a `UserBinding` does not reach `Success` (`status.phase` is `Failture`—the literal CRD status value—or `Unknown`), inspect `status.delegationClusters.statuses`:
+
+```bash
+kubectl get userbinding <binding-name> -o jsonpath='{.status.delegationClusters.statuses}'
+```
+
+- **`PermissionDenied` — `attempting to grant RBAC permissions not currently held`**: The operator does not hold all rules contained in the role on that cluster. Have an administrator with sufficient permissions (such as a **Platform Administrator**) recreate the `UserBinding`.
+- **`ClusterNotAccessible` — `no clusterroles found for role <role>`**: The target workload cluster has not received the role's generated `ClusterRole` objects yet. Check the `RoleTemplate`'s `status.syncStatus` on the `global` cluster.
