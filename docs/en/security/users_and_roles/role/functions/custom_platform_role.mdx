@@ -9,7 +9,7 @@ Use a custom `RoleTemplate` (`auth.alauda.io/v1beta1`) on the `global` cluster o
 - **Remove permissions** from a built-in Platform Role while keeping web console project/namespace access (for example, a read-only Developer without `secrets` or `pods/exec`), or
 - **Manage one custom role across multiple clusters** and bind it dynamically to projects or namespaces via `UserBinding`.
 
-If you only want to **add** permissions on top of an existing built-in role, use the much simpler additive pattern in [Create Custom Roles](./custom_role_guide.mdx#recipe-1-extend-a-built-in-role-additive-pattern) instead.
+If you only want to **add** permissions on top of an existing built-in role, use the much simpler additive pattern in [Create Custom Roles](./custom_role_guide.mdx#recipe-1-extend-a-built-in-role-additive-pattern) instead. All CLI steps below use [ACP CLI (`ac`)](../../../../ui/cli_tools/ac/ac-and-kubectl-usage.md).
 
 ## How RoleTemplate Works
 
@@ -28,7 +28,7 @@ RoleTemplate (global cluster)
 Do not confuse **level** (`metadata.labels["auth.cpaas.io/roletemplate.level"]`, which decides *where a user is assigned the role*) with **scope** (`spec.aggregationRules[].scope`, which decides *which generated `ClusterRole` receives each rule*).
 
 - **`platform` level templates** generate **1** `ClusterRole` and support **only `scope: cluster`** (using any other scope puts the template into `Failed` / `ValidationFailed`). Custom `cluster`-level roles (**Cluster Administrator**) are not supported—for restricted cluster-wide permissions on a specific workload cluster, create a native `ClusterRole` and `ClusterRoleBinding` on that cluster instead.
-- **`project` and `namespace` level templates** generate **5** `ClusterRole` objects—one per scope below. You only need to populate the scopes your role actually uses; unconfigured scopes remain empty.
+- **`project` and `namespace` level templates** generate **5** `ClusterRole` objects—one per scope below. Populate only the scopes your role actually uses; unconfigured scopes remain empty.
 
 | `scope` Value | Generated ClusterRole Suffix | Where Bound by `UserBinding` | When You Actually Need It |
 | --- | --- | --- | --- |
@@ -41,164 +41,49 @@ Do not confuse **level** (`metadata.labels["auth.cpaas.io/roletemplate.level"]`,
 ### Required Labels on Every Custom RoleTemplate
 
 :::caution Always set `rbac.cpaas.io/version: "v2"` and `auth.cpaas.io/roletemplate.frozen: "false"`
-When you create a custom `RoleTemplate` without these labels, `auth-controller2` automatically defaults `version` to `"v1"` (which **ignores `aggregationRules`**) and `frozen` to `"true"` (which **blocks subsequent `spec` updates**).
+When you create a custom `RoleTemplate` without these labels, `auth-controller2` defaults `version` to `"v1"` (which **ignores `aggregationRules`**) and `frozen` to `"true"` (which **blocks subsequent `spec` updates**).
 
-In addition, custom `RoleTemplate` objects follow a **one-shot render model**: after each successful render, the controller automatically flips `auth.cpaas.io/roletemplate.frozen` back to `"true"` to protect existing roles during platform upgrades. Whenever you edit `spec` later, set `auth.cpaas.io/roletemplate.frozen: "false"` again to trigger a re-render.
+Custom `RoleTemplate` objects also follow a **one-shot render model**: after each successful render, the controller automatically sets `auth.cpaas.io/roletemplate.frozen` back to `"true"` to protect existing roles during platform upgrades. Whenever you edit `spec` later, set `auth.cpaas.io/roletemplate.frozen: "false"` again to trigger a re-render.
 :::
 
-Always include these four labels on custom templates:
+Always include these four labels on custom templates (`level` is `platform`, `project`, or `namespace`; never set `official: "true"` on custom roles):
 
 ```yaml
 metadata:
-  labels:
-    auth.cpaas.io/roletemplate.level: namespace    # platform | project | namespace
-    auth.cpaas.io/roletemplate.official: "false"   # Never set "true" on custom roles
-    rbac.cpaas.io/version: "v2"                    # Required for v2 naming and aggregationRules
-    auth.cpaas.io/roletemplate.frozen: "false"     # Unlocks rendering (auto-resets to "true" after render)
-```
-
-## Choose a Rule Authoring Method
-
-| Method | Best For | Multi-Cluster Handling | Supports All 5 Scopes? | Lifecycle Status |
-| --- | --- | --- | --- | --- |
-| **Recipe A: Clone and modify a built-in role** | **Easiest for trimming a built-in role** (for example, `Developers` without `secrets` or `pods/exec`)—no need to guess ACP resource names or console rules | Add `rbac.cpaas.io/sync.scope: "platform"` on the single exported `ClusterRole` | Yes (reuses built-in console/system scopes) | **Recommended starting point** |
-| **Recipe B: Minimal allowlist from scratch** | Strict read-only or zero-trust console roles with explicit rules in every scope | Add `rbac.cpaas.io/sync.scope: "platform"` on each source `ClusterRole` | Yes | **Recommended for strict read-only roles** |
-| **Recipe C: Aggregate into a built-in role** | Extending a built-in role (such as `Developers`) for **all** users holding that role | Add `rbac.cpaas.io/sync.scope: "platform"` on the source `ClusterRole` | Yes | **Recommended for Extensions & platform-wide additions** |
-| **Recipe D: Inline `customRules`** | Single-scope `kubectl`/API or additive roles (primary scope only) | Handled automatically by `RoleTemplate` | No (no `scope` field on `customRules`) | Supported for simple single-scope roles |
-| **Recipe E: `FunctionResource` (`spec.rules`)** | Reusing existing catalog entries not yet migrated to Extension `ClusterRole` objects | Handled automatically by `RoleTemplate` | Yes (resolved from `FunctionResource`) | **Transitional** (being phased out as modules migrate to Extension `ClusterRole` objects) |
-
-:::note Do not mix direct rules and `aggregationRules` on the same scope
-If a scope has an `aggregationRules` entry, Kubernetes's aggregation controller owns that generated `ClusterRole`'s `.rules` field and overwrites any rules generated from `spec.rules` or `spec.customRules` for that scope.
-:::
-
-## Recipe A: Clone and Modify a Built-in Role (Recommended)
-
-If you want a role that behaves like a built-in role (for example, **Developers** with `secrets` and `pods/exec` removed), you do **not** need to look up ACP's API groups or hand-write console visibility rules. Export the built-in role's current business rules into one editable `ClusterRole`, delete or tighten only the lines you want to change, and let the `RoleTemplate` reuse the built-in role's four system/console scopes unchanged. For a **strictly read-only** role across every scope (including `cpaas-system`), skip directly to [Recipe B](#recipe-b-minimal-read-only-developer-from-scratch).
-
-### Step 1: Export the Built-in Role's Business Rules
-
-Run on a **workload cluster** where your target Extensions are installed (or on the `global` cluster if all clusters run the same Extensions). This command exports every current `business-ns` rule from built-in **Developers** (`cpaas:namespace-developer`)—including installed Extensions—into one clean `ClusterRole` file:
-
-```bash
-{
-  cat <<'EOF'
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: custom:dev-no-secrets:business-ns
-  labels:
-    rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"
-    rbac.cpaas.io/sync.scope: "platform"
-EOF
-  kubectl get clusterrole cpaas:namespace-developer -o yaml \
-    | awk '/^rules:/{p=1; print; next} p && /^[a-zA-Z]/{p=0} p'
-} > dev-no-secrets-rules.yaml
-```
-
-### Step 2: Edit Only the Permissions You Want to Change
-
-Open `dev-no-secrets-rules.yaml` and modify only the target resources or verbs:
-
-- **Block Secrets:** If a rule lists only `- secrets` under `resources:`, delete the entire `- apiGroups:` rule block (do not leave `resources:` empty); if it lists multiple resources, remove only the `- secrets` line.
-- **Block container exec / port-forward:** Remove `pods/exec`, `pods/attach`, and `pods/portforward` using the same rule.
-- **Prevent deletions:** Replace `- '*'` with explicit verbs (or remove `delete` / `deletecollection`). If a rule groups multiple resources together, split the target resource into its own rule entry before tightening its `verbs`.
-
-Because multiple Extensions can contribute rules for the same resource, verify no unwanted entries remain before applying:
-
-```bash
-grep -n -E 'secrets|pods/exec|pods/attach|pods/portforward' dev-no-secrets-rules.yaml
-```
-
-### Step 3: Apply the Cloned ClusterRole and RoleTemplate on the `global` Cluster
-
-Switch to the `global` cluster context (copy `dev-no-secrets-rules.yaml` to the `global` node if you exported it from a workload cluster) and apply the edited business rules (`rbac.cpaas.io/sync.scope: "platform"` automatically replicates them to all workload clusters):
-
-```bash
-kubectl apply -f dev-no-secrets-rules.yaml
-```
-
-Next, create `dev-no-secrets-roletemplate.yaml`. Only `business-ns` points to your edited `ClusterRole`; the four console and system scopes reuse built-in **Developers** unchanged:
-
-```yaml
-apiVersion: auth.alauda.io/v1beta1
-kind: RoleTemplate
-metadata:
-  name: dev-no-secrets
-  annotations:
-    cpaas.io/display-name: Developer (No Secrets)
-    cpaas.io/display-name.en: Developer (No Secrets)
-    cpaas.io/description: Built-in Developers role without Secrets or Pod exec.
-    cpaas.io/description.en: Built-in Developers role without Secrets or Pod exec.
   labels:
     auth.cpaas.io/roletemplate.level: namespace
     auth.cpaas.io/roletemplate.official: "false"
     rbac.cpaas.io/version: "v2"
     auth.cpaas.io/roletemplate.frozen: "false"
-spec:
-  aggregationRules:
-    # Your edited business-namespace rules
-    - scope: business-ns
-      clusterRoleSelectors:
-        - matchLabels:
-            rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"
-    # Reuse built-in Developers for console views and platform metadata (keep as-is)
-    - scope: cluster
-      clusterRoleSelectors:
-        - matchLabels:
-            rbac.cpaas.io/aggregate-to-namespace-developer: "true"
-            rbac.cpaas.io/aggregate-to-scope-cluster: "true"
-    - scope: system-ns
-      clusterRoleSelectors:
-        - matchLabels:
-            rbac.cpaas.io/aggregate-to-namespace-developer: "true"
-            rbac.cpaas.io/aggregate-to-scope-system-ns: "true"
-    - scope: project-ns
-      clusterRoleSelectors:
-        - matchLabels:
-            rbac.cpaas.io/aggregate-to-namespace-developer: "true"
-            rbac.cpaas.io/aggregate-to-scope-project-ns: "true"
-    - scope: kube-public
-      clusterRoleSelectors:
-        - matchLabels:
-            rbac.cpaas.io/aggregate-to-namespace-developer: "true"
-            rbac.cpaas.io/aggregate-to-scope-kube-public: "true"
 ```
 
-Apply on the `global` cluster:
+## Choose a Rule Authoring Method
 
-```bash
-kubectl apply -f dev-no-secrets-roletemplate.yaml
-```
+| Method | Best For | Multi-Cluster Handling | Supports All 5 Scopes? | Status |
+| --- | --- | --- | --- | --- |
+| **Recipe A: Minimal allowlist from scratch** | Read-only console roles, "no Secrets" roles, or strict least privilege across every scope | `rbac.cpaas.io/sync.scope: "platform"` on each source `ClusterRole` | Yes | **Recommended** |
+| **Recipe B: Clone and modify a built-in role** | Trimming specific `business-ns` permissions from a built-in read/write role (such as `Developers`) | `rbac.cpaas.io/sync.scope: "platform"` on exported `ClusterRole` objects | Yes | Supported (requires removing `*/*` and auditing companion scopes) |
+| **Recipe C: Aggregate into a built-in role** | Extending a built-in role for **all** users holding that role | `rbac.cpaas.io/sync.scope: "platform"` on the source `ClusterRole` | Yes | **Recommended for Extensions & platform-wide additions** |
+| **Recipe D: Inline `customRules`** | Single-scope CLI/API or additive roles (primary scope only) | Handled automatically by `RoleTemplate` | No (no `scope` field on `customRules`) | Supported for simple single-scope roles |
 
-Once `status.phase` is `Ready`, `Developer (No Secrets)` appears in **Users** > **Platform Roles** and can be assigned through the console or a `UserBinding` (see [Manage Roles and Role Bindings](./manage_roles.mdx)).
+:::note Do not mix direct rules and `aggregationRules` on the same scope
+If a scope has an `aggregationRules` entry, Kubernetes's aggregation controller owns that generated `ClusterRole`'s `.rules` field and overwrites any rules generated from `spec.rules` or `spec.customRules` for that scope.
+:::
 
-- **Easy future edits:** To adjust permissions later, edit `custom:dev-no-secrets:business-ns` on the `global` cluster (via `kubectl` or **Users** > **Kubernetes Roles** > `...` > **Update**). Changes sync to all workload clusters automatically—no need to unfreeze the `RoleTemplate`.
-- **Upgrade snapshot behavior:** Your edited `business-ns` rules remain a stable snapshot (newly installed Extensions will not silently add permissions to this role), while the four reused console/system scopes continue to update automatically across ACP upgrades.
+## Recipe A: Minimal Read-Only Developer From Scratch (Recommended) \{#recipe-a-minimal-read-only-developer-from-scratch}
 
-### Cloning Other Project and Namespace Built-in Roles
-
-To clone another project- or namespace-level built-in role with the same workflow, change only the export source, `roletemplate.level`, and the reused built-in label:
-
-| Built-in Role to Clone | Export From (`kubectl get clusterrole`) | `roletemplate.level` | Reused Scopes in `RoleTemplate` |
-| --- | --- | --- | --- |
-| **Developers** | `cpaas:namespace-developer` | `namespace` | 4 system scopes above using `rbac.cpaas.io/aggregate-to-namespace-developer` |
-| **Namespace Administrator** | `cpaas:namespace-admin` | `namespace` | 4 system scopes using `rbac.cpaas.io/aggregate-to-namespace-admin` |
-| **Project Manager** | `cpaas:project-admin` | `project` | 4 system scopes using `rbac.cpaas.io/aggregate-to-project-admin` |
-
-*(Custom **Cluster Administrator** roles are not supported—use a native per-cluster `ClusterRole` + `ClusterRoleBinding` on the target workload cluster instead. **Platform Auditors** uses wildcard `*/*` read rules and cannot be trimmed by deleting individual resource names.)*
-
-## Recipe B: Minimal Read-Only Developer From Scratch
-
-Use this allowlist pattern when you want a strictly read-only console role (`readonly-developer`) with zero write permissions in any scope (including `cpaas-system`)—built cleanly from scratch rather than editing down 150 read/write rules:
+Use this allowlist pattern for read-only console roles or "no Secrets" roles (`readonly-developer`) with zero write permissions in any scope:
 
 - Allows viewing workloads, Services, ConfigMaps, Events, and Pod logs in assigned business namespaces;
-- **Excludes** `secrets`, `pods/exec`, and all write operations;
-- Includes only the verified minimal `cluster` and `system-ns` rules needed to open projects in the ACP web console;
-- Replicates automatically from the `global` cluster to all workload clusters via `rbac.cpaas.io/sync.scope: "platform"`.
+- **Excludes** `secrets`, `pods/exec`, `pods/attach`, `pods/portforward`, `pods/ephemeralcontainers`, and all write operations;
+- Includes the minimal `cluster` and `system-ns` rules required for a standalone custom role to open projects and namespaces in the ACP web console;
+- Replicates automatically from `global` to all workload clusters via `rbac.cpaas.io/sync.scope: "platform"`.
 
 ### Step 1: Create the Source ClusterRoles on the `global` Cluster
 
-Use your own unique aggregation label (here `rbac.cpaas.io/aggregate-to-readonly-developer: "true"`) paired with one scope label per `ClusterRole`. Do **not** attach built-in `aggregate-to-namespace-developer` labels unless you want to grant these rules to every existing Developer as well.
+Use your own unique aggregation label (`rbac.cpaas.io/aggregate-to-readonly-developer: "true"`) paired with one scope label per `ClusterRole`. Do **not** attach built-in `aggregate-to-namespace-developer` labels unless you want to grant these rules to every existing Developer as well.
+
+Save the following manifest as `readonly-developer-clusterroles.yaml`:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -266,7 +151,6 @@ rules:
   - apiGroups: ["platform.tkestack.io"]
     resources: ["clusters"]
     verbs: ["get", "list", "watch"]
-  # Optional: add storageclasses or ingressclasses if users inspect PVCs or Ingresses
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -289,15 +173,22 @@ rules:
     verbs: ["get", "list", "watch"]
 ```
 
-Apply on the `global` cluster:
+Switch to `global` and apply:
 
 ```bash
-kubectl apply -f readonly-developer-clusterroles.yaml
+ac config use-cluster global
+ac apply -f readonly-developer-clusterroles.yaml
 ```
 
-On workload clusters, `auth-controller2` automatically creates distributed copies named `<name>:distributed` carrying the same aggregation labels.
+On workload clusters, `auth-controller2` automatically creates distributed copies named `<name>:distributed` carrying the same aggregation labels. If users also need to inspect StorageClasses or IngressClasses in dropdowns, add read rules for `storage.k8s.io/storageclasses` or `networking.k8s.io/ingressclasses` to `custom:readonly-developer:cluster`.
+
+:::warning Cross-cluster metadata visibility in direct API calls
+Because `clusters`, `clustermodules`, `clusterviews`, `projects`, and `namespaces` in `custom:readonly-developer:cluster` have no `resourceNames`, direct `ac` or Kubernetes API queries can read cluster, project, and namespace metadata across tenants. The web console filters lists by the user's `UserBinding` records; to enforce the same tenant filtering on direct API queries, enable [ACP API Refiner](../../../security_and_compliance/api_security/intro.mdx).
+:::
 
 ### Step 2: Create the RoleTemplate on the `global` Cluster
+
+Save the following manifest as `readonly-developer-roletemplate.yaml`:
 
 ```yaml
 apiVersion: auth.alauda.io/v1beta1
@@ -333,17 +224,130 @@ spec:
             rbac.cpaas.io/aggregate-to-scope-system-ns: "true"
 ```
 
-Apply on the `global` cluster:
+Apply on `global`:
 
 ```bash
-kubectl apply -f readonly-developer-roletemplate.yaml
+ac apply -f readonly-developer-roletemplate.yaml
 ```
 
-Once `status.phase` is `Ready`, `Read-Only Developer` appears in **Users** > **Platform Roles** and can be assigned to users or groups through the console or a `UserBinding` (see [Manage Roles and Role Bindings](./manage_roles.mdx)).
+Once `status.phase` is `Ready`, `Read-Only Developer` appears in **Users** > **Platform Roles** and can be assigned via Console or `UserBinding` (see [Manage Roles and Role Bindings](./manage_roles.mdx)).
+
+## Recipe B: Clone and Modify a Built-in Role \{#recipe-b-clone-and-modify-a-built-in-role}
+
+Use this pattern when you want a **read/write** role based on a built-in role (for example, **Developers** without `secrets` or Pod exec/debug) without rewriting over 100 workload rules from scratch. For read-only or strict least-privilege roles, use [Recipe A](#recipe-a-minimal-read-only-developer-from-scratch) instead.
+
+### Step 1: Export the Built-in Role's Business Rules
+
+Switch to a **workload cluster** where your target Extensions are installed (or `global` if all clusters run the same Extensions) and export `cpaas:namespace-developer`:
+
+```bash
+ac config use-cluster <workload-cluster>
+{
+  cat <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: custom:dev-no-secrets:business-ns
+  labels:
+    rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"
+    rbac.cpaas.io/aggregate-to-scope-business-ns: "true"
+    rbac.cpaas.io/sync.scope: "platform"
+EOF
+  ac get clusterrole cpaas:namespace-developer -o yaml \
+    | awk '/^rules:/{p=1; print; next} p && /^[a-zA-Z]/{p=0} p'
+} > dev-no-secrets-rules.yaml
+```
+
+### Step 2: Remove Wildcards and Sensitive Permissions
+
+Open `dev-no-secrets-rules.yaml` and edit carefully:
+
+1. **Delete the `*/*` wildcard read block:** Built-in **Developers**, **Namespace Administrator**, and **Project Manager** all include a catch-all read block (`apiGroups: ['*']`, `resources: ['*']`, `verbs: [get, list, watch]`). Delete that entire `- apiGroups:` block; otherwise `secrets` remains readable even after deleting explicit `secrets` rules. Explicit rules for core workloads (`pods`, `deployments`, `services`, `configmaps`, `ingresses`, etc.) remain intact.
+2. **Delete whole blocks for `secrets` and Pod debug subresources:** Delete the entire `- apiGroups:` blocks whose `resources` list contains only `secrets` or only `pods/ephemeralcontainers`, `pods/exec`, and `pods/attach` (never leave `resources: []` empty).
+3. **Remove inline subresources from shared rules:** In the multi-resource core rule (`services`, `pods`, `pods/log`, ...), remove only the `- pods/exec` and `- pods/portforward` lines.
+
+Verify before applying that neither sensitive resources nor any `apiGroups: ['*']` wildcard remain:
+
+```bash
+grep -n -E 'secrets|pods/exec|pods/attach|pods/portforward|pods/ephemeralcontainers' dev-no-secrets-rules.yaml
+awk '/apiGroups:/{a=1; next} a && /^[[:space:]]*-/{if ($0 ~ /[*]/) print NR": apiGroups wildcard"; next} {a=0}' dev-no-secrets-rules.yaml
+```
+
+Both commands should produce no output.
+
+### Step 3: Pair with Safe Companion Scopes and Apply on `global`
+
+:::caution Do not reuse built-in companion scopes unchanged for restricted roles
+Built-in `cpaas:namespace-developer:kube-public` grants read access to `secrets` in `kube-public` plus write access to shared templates. Built-in `:cluster` and `:system-ns` also grant write permissions to several platform CRDs (such as `ace3.alauda.io/productions`, `monitoring.coreos.com/probes`, and `operator.devops.alauda.io/*`).
+
+- **Recommended:** Omit `scope: kube-public` and create minimal `:cluster` and `:system-ns` `ClusterRole` objects modeled on [Recipe A Step 1](#recipe-a-minimal-read-only-developer-from-scratch) (using label `rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"` and adding `storageclasses`/`ingressclasses` read rules if Developers create PVCs or Ingresses).
+- **If you need extra console views or dropdown catalogs** (for example, `projectview` and member management when cloning **Project Manager**), export each required scope (`ac get clusterrole cpaas:<role>:<scope> -o yaml`), remove unwanted write rules, and aggregate your edited copy instead of reusing the built-in scope unchanged.
+:::
+
+Save the companion `:cluster` and `:system-ns` `ClusterRole` objects (copied from Recipe A Step 1 with `name: custom:dev-no-secrets:cluster` / `custom:dev-no-secrets:system-ns` and label `rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"`) as `dev-no-secrets-console.yaml`, and save the `RoleTemplate` below as `dev-no-secrets-roletemplate.yaml`:
+
+```yaml
+apiVersion: auth.alauda.io/v1beta1
+kind: RoleTemplate
+metadata:
+  name: dev-no-secrets
+  annotations:
+    cpaas.io/display-name: Developer (No Secrets)
+    cpaas.io/display-name.en: Developer (No Secrets)
+    cpaas.io/description: Developers workload permissions without Secrets, Pod exec/debug, or system-scope writes.
+    cpaas.io/description.en: Developers workload permissions without Secrets, Pod exec/debug, or system-scope writes.
+  labels:
+    auth.cpaas.io/roletemplate.level: namespace
+    auth.cpaas.io/roletemplate.official: "false"
+    rbac.cpaas.io/version: "v2"
+    auth.cpaas.io/roletemplate.frozen: "false"
+spec:
+  aggregationRules:
+    - scope: business-ns
+      clusterRoleSelectors:
+        - matchLabels:
+            rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"
+            rbac.cpaas.io/aggregate-to-scope-business-ns: "true"
+    - scope: cluster
+      clusterRoleSelectors:
+        - matchLabels:
+            rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"
+            rbac.cpaas.io/aggregate-to-scope-cluster: "true"
+    - scope: system-ns
+      clusterRoleSelectors:
+        - matchLabels:
+            rbac.cpaas.io/aggregate-to-dev-no-secrets: "true"
+            rbac.cpaas.io/aggregate-to-scope-system-ns: "true"
+```
+
+Switch to `global` and apply all three files:
+
+```bash
+ac config use-cluster global
+ac apply -f dev-no-secrets-rules.yaml
+ac apply -f dev-no-secrets-console.yaml
+ac apply -f dev-no-secrets-roletemplate.yaml
+```
+
+To adjust permissions later, edit `custom:dev-no-secrets:business-ns` on `global` (via `ac` or **Users** > **Kubernetes Roles** > `...` > **Update**); changes sync to all workload clusters automatically without unfreezing the `RoleTemplate`. Your exported `business-ns` rules stay a fixed snapshot across ACP upgrades.
+
+### Cloning Other Project and Namespace Built-in Roles
+
+| Built-in Role to Clone | Export Business Rules From | `roletemplate.level` | Notes on Companion Scopes |
+| --- | --- | --- | --- |
+| **Developers** | `cpaas:namespace-developer` | `namespace` | Remove `*/*`, `secrets`, and Pod exec/debug rules; pair with minimal `:cluster` + `:system-ns` |
+| **Namespace Administrator** | `cpaas:namespace-admin` | `namespace` | Also includes `*/*` and `pods/ephemeralcontainers`; export and trim `cpaas:namespace-admin:cluster` / `:system-ns` if member management is required |
+| **Project Manager** | `cpaas:project-admin` | `project` | Also includes `*/*` and `pods/ephemeralcontainers`; export and trim `cpaas:project-admin:cluster` and `:project-ns` (minimal `acp-userview` rules alone omit `projectview` and project management) |
+
+Custom **Cluster Administrator** roles are not supported—use a native per-cluster `ClusterRole` + `ClusterRoleBinding` on the target workload cluster instead. **Platform Auditors** relies primarily on a single `*/*` read rule rather than per-resource rules, so build restricted platform-wide audit roles from scratch using an allowlist (`roletemplate.level: platform` with `scope: cluster`).
 
 ## Recipe C: Extend a Built-in Role for All Users (Kubernetes Aggregation Pattern)
 
-If you deploy an in-house Operator or CRD and want **every user holding a built-in role** (for example, all **Developers**) to automatically receive permissions for that CRD—without creating a new `RoleTemplate`—create one labeled `ClusterRole` on the `global` cluster:
+:::warning Cluster-wide impact on all existing holders
+A `ClusterRole` carrying a built-in aggregation label immediately grants its rules to **every** user and group holding that built-in role across all clusters. For a single user or namespace, use [Recipe 1 in Create Custom Roles](./custom_role_guide.mdx#recipe-1-extend-a-built-in-role-additive-pattern) instead.
+:::
+
+If you deploy an in-house Operator or CRD and want every holder of a built-in role (for example, all **Developers**) to receive permissions for that CRD, save the manifest below as `my-crd-developer-ext.yaml` and apply it on `global`:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -360,7 +364,20 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ```
 
-Kubernetes automatically merges these rules into `cpaas:namespace-developer` on every cluster.
+```bash
+ac config use-cluster global
+ac apply -f my-crd-developer-ext.yaml
+```
+
+Verify that Kubernetes merged the rule on a target workload cluster, or revert by deleting the source `ClusterRole` on `global`:
+
+```bash
+ac config use-cluster <workload-cluster>
+ac get clusterrole cpaas:namespace-developer -o yaml | grep -A 5 example.mycompany.io
+
+ac config use-cluster global
+ac delete clusterrole custom:my-crd:business-ns:edit
+```
 
 ### Built-in Aggregation Labels Reference
 
@@ -383,7 +400,9 @@ Scope labels (required for `project` and `namespace` built-in roles):
 
 ## Recipe D: Inline `customRules` (Single-Scope Quick Option)
 
-Use `spec.customRules` for lightweight **multi-cluster `kubectl`/API roles** or **additive templates** that only need rules in their primary scope (`business-ns` for `project`/`namespace`, or `cluster` for `platform`). Because `customRules` has no `scope` field and cannot carry separate `cluster` and `system-ns` rules, use Recipe A or B instead for standalone web console roles.
+Use `spec.customRules` for lightweight **multi-cluster CLI/API roles** or **additive templates** that only need rules in their primary scope (`business-ns` for `project`/`namespace`, or `cluster` for `platform`). Because `customRules` has no `scope` field and cannot carry separate `cluster` and `system-ns` rules, use Recipe A or B instead for standalone web console roles.
+
+Save as `configmap-reader-roletemplate.yaml` and apply on `global` (`ac config use-cluster global && ac apply -f configmap-reader-roletemplate.yaml`):
 
 ```yaml
 apiVersion: auth.alauda.io/v1beta1
@@ -405,49 +424,45 @@ spec:
       verbs: ["get", "list", "watch"]
 ```
 
-## Recipe E: Reuse Existing `FunctionResource` Entries (Transitional)
+:::note Transitional `FunctionResource` rules (`spec.rules`)
+While legacy modules finish migrating to native Extension `ClusterRole` objects, you can inspect remaining `FunctionResource` objects on `global` (`ac get functionresource`) and reference them under `spec.rules`:
 
-While product modules complete their migration from `FunctionResource` to native Extension `ClusterRole` objects, you can still inspect and reference remaining `FunctionResource` entries on the `global` cluster:
-
-```bash
-kubectl get functionresource \
-  -o custom-columns='NAME:.metadata.name,MODULE:.metadata.labels.auth\.cpaas\.io/functionresource\.module,DISPLAY:.metadata.annotations.cpaas\.io/functionresource\.function\.display-name\.en'
+```yaml
+spec:
+  rules:
+    - functionResourceRef: acp-alertsquery
+      verbs: ["get", "list", "watch"]
 ```
 
-:::warning Migration notice
-As modules move their permissions into native Extension `ClusterRole` objects, the corresponding `FunctionResource` objects are retired in future releases. If a custom `RoleTemplate` references a `FunctionResource` that does not exist, conversion fails with `status.phase: Failed` and `reason: FunctionResourcesNotFound` (existing generated `ClusterRole` objects are preserved until fixed). Prefer **Recipe A** or **Recipe B** for new custom roles.
+`FunctionResource` entries are retired as modules migrate. If a referenced entry is removed in a future release, conversion fails with `status.phase: Failed` (`FunctionResourcesNotFound`); prefer **Recipe A** or **Recipe B** for new custom roles.
 :::
 
 ## Verify a RoleTemplate
 
-### 1. Check Conversion and Multi-Cluster Sync Status
+Replace `<template-name>` below with your template name (`readonly-developer` for Recipe A, or `dev-no-secrets` for Recipe B). For namespace-level templates, generated `ClusterRole` objects follow `cpaas:namespace-<template-name>` (and `:cluster`, `:system-ns`, `:project-ns`, `:kube-public`); for project-level templates, `cpaas:project-<template-name>`.
 
-Run on the `global` cluster (replace `dev-no-secrets` with your template name):
+### 1. Check Conversion Status on `global`
 
 ```bash
-kubectl get roletemplate dev-no-secrets \
+ac config use-cluster global
+ac get roletemplate <template-name> \
   -o jsonpath='Phase: {.status.phase}{"\n"}Generated: {.status.clusterRoles}{"\n"}BusinessSync: {.status.syncStatus.business.syncedClusters}/{.status.syncStatus.business.totalClusters}{"\n"}'
 ```
 
-Expected output:
+`Phase` should be `Ready`. If `Phase` is `Failed`, inspect `ac get roletemplate <template-name> -o jsonpath='{.status.conditions}'`.
 
-- `Phase: Ready`
-- `Generated:` lists `cpaas:namespace-dev-no-secrets` and its four scoped companions (`:cluster`, `:kube-public`, `:project-ns`, `:system-ns`)
-- `BusinessSync:` shows all accessible workload clusters synced
+:::note Always verify directly on target workload clusters
+`status.syncStatus.business.syncedClusters` also increments for workload clusters that were skipped because they were unreachable or running a mismatched ACP version. Confirm the generated `ClusterRole` directly on each target workload cluster in the next step.
+:::
 
-If `Phase` is `Failed`, inspect `status.conditions`:
+### 2. Verify Aggregated Rules on Target Clusters
 
-```bash
-kubectl get roletemplate dev-no-secrets -o jsonpath='{.status.conditions}'
-```
-
-### 2. Verify Aggregated Rules Are Populated
-
-Check that the generated `ClusterRole` actually collected rules on both the `global` cluster and target workload clusters:
+Switch to each target workload cluster (and `global`) and confirm the generated `ClusterRole` objects exist and contain rules:
 
 ```bash
-kubectl get clusterrole cpaas:namespace-dev-no-secrets -o jsonpath='{.rules}'
-kubectl get clusterrole cpaas:namespace-dev-no-secrets:cluster -o jsonpath='{.rules}'
+ac config use-cluster <workload-cluster>
+ac get clusterrole cpaas:namespace-<template-name> -o jsonpath='{.rules}'
+ac get clusterrole cpaas:namespace-<template-name>:cluster -o jsonpath='{.rules}'
 ```
 
 If `.rules` is empty, verify that:
@@ -458,32 +473,52 @@ If `.rules` is empty, verify that:
 
 ### 3. Verify User Permissions End-to-End
 
-After assigning the role to a user in a project/namespace via Console or `UserBinding` (see [Manage Roles and Role Bindings](./manage_roles.mdx)), verify on the target workload cluster:
+1. Assign the custom role to a test user via Console or `UserBinding` (see [Manage Roles and Role Bindings](./manage_roles.mdx)).
+2. Because RBAC permissions are additive, check on `global` (`ac config use-cluster global && ac get userbinding`) and on the target workload cluster (`ac get rolebinding -n <namespace>`, `ac get clusterrolebinding`) and remove any broader bindings (such as **Developers**) from the test user before verifying denied permissions.
+3. Sign in as the test user (`ac login` and `ac config use-cluster <workload-cluster>`) and verify both allowed and denied actions:
 
-```bash
-kubectl auth can-i get deployments -n <namespace> --as=<user>
-kubectl auth can-i get pods --subresource=log -n <namespace> --as=<user>
-kubectl auth can-i get secrets -n <namespace> --as=<user>   # should return "no"
-```
+   ```bash
+   ac auth can-i get deployments -n <namespace>
+   ac auth can-i get pods --subresource=log -n <namespace>
+   ac auth can-i get secrets -n <namespace>
+   ac auth can-i create pods --subresource=exec -n <namespace>
+   ac auth can-i update pods --subresource=ephemeralcontainers -n <namespace>
+   ```
+
+Expected results: `deployments` and `pods --subresource=log` return `yes`; `secrets`, `pods --subresource=exec`, and `pods --subresource=ephemeralcontainers` return `no`. To verify from a Platform Administrator `ac` session without signing in as the test user, submit a `SubjectAccessReview` as shown in [Verify Effective Permissions](./custom_role_guide.mdx#verify-effective-permissions) (the ACP proxy overrides `--as` impersonation on `ac auth can-i`).
 
 ## Update or Delete a Custom RoleTemplate
 
 ### Update
 
-1. If you use Recipe A or B, update your source `ClusterRole` on the `global` cluster (via `kubectl` or **Users** > **Kubernetes Roles** > `...` > **Update**)—rule changes propagate to all workload clusters automatically without unfreezing the `RoleTemplate`.
+1. For Recipe A or B, update your source `ClusterRole` on `global` (via `ac apply` or **Users** > **Kubernetes Roles** > `...` > **Update**)—rule changes propagate to all workload clusters automatically without unfreezing the `RoleTemplate`.
 2. If you edited the `RoleTemplate`'s own `spec`, set `auth.cpaas.io/roletemplate.frozen: "false"` so `auth-controller2` renders the new `spec` once and then re-freezes it:
 
    ```bash
-   kubectl label roletemplate dev-no-secrets auth.cpaas.io/roletemplate.frozen=false --overwrite
+   ac config use-cluster global
+   ac label roletemplate <template-name> auth.cpaas.io/roletemplate.frozen=false --overwrite
    ```
 
 ### Delete
 
-1. Find and remove any `UserBinding` objects referencing the custom `RoleTemplate` first (`kubectl get userbinding -l auth.cpaas.io/role.name=dev-no-secrets`).
-2. Delete the `RoleTemplate` on the `global` cluster:
+1. Find and delete any `UserBinding` objects referencing the custom `RoleTemplate` on `global`:
 
    ```bash
-   kubectl delete roletemplate dev-no-secrets
+   ac config use-cluster global
+   ac get userbinding -l auth.cpaas.io/role.name=<template-name>
+   ac delete userbinding <binding-name>
    ```
 
-`auth-controller2` automatically garbage-collects all generated `ClusterRole` objects across the `global` cluster and workload clusters. Delete any hand-authored source `ClusterRole` objects from Recipe A or B separately (their `:distributed` copies on workload clusters are cleaned up automatically).
+2. Delete the `RoleTemplate` and any hand-authored source `ClusterRole` objects on `global`:
+
+   ```bash
+   ac delete roletemplate <template-name>
+   ac delete clusterrole custom:<template-name>:business-ns custom:<template-name>:cluster custom:<template-name>:system-ns
+   ```
+
+3. `auth-controller2` cleans up generated `ClusterRole` objects and `:distributed` copies on reachable workload clusters, but removes the sync finalizer even if a workload cluster is unreachable at deletion time. Check each workload cluster for leftover copies and delete any that remain:
+
+   ```bash
+   ac config use-cluster <workload-cluster>
+   ac get clusterrole | grep ':distributed'
+   ```
