@@ -496,8 +496,8 @@ the report.
 
 Review the report for repository and tag candidates, current digests, manifest media types, and
 issues such as repositories that need a mapping, unreadable links, or invalid manifests. A revision
-listed as unreferenced has no current tag in that repository; the report does not establish that
-it is safe to delete. The report is unsigned and is not a write permit or migration checkpoint.
+listed as unreferenced was not referenced by any current tag the scan could read in that repository.
+The report does not establish that it is safe to delete. The report is unsigned and is not a write permit or migration checkpoint.
 The scanner rejects `--apply` and `--dry-run=false`.
 
 To render a previously saved unsigned report without scanning the storage again, run:
@@ -527,22 +527,16 @@ manifests. After metadata-only pruning, storage manifest links can still retain 
 
 ### Prepare the Maintenance Window
 
-In `modern` mode, `ac adm registry gc` resolves the Registry operand namespace from the
-installation binding and uses the bound Service's selector to find a ready Registry Pod. The CLI
-refuses GC if it cannot verify the binding or find that Pod. Before cleanup, verify that the
-current kubeconfig context and Registry mode select the intended cluster and backend.
+Run `ac adm registry --help` and check that it lists `gc` before using this procedure. In `modern`
+mode, `ac adm registry gc` resolves the Registry operand namespace from the installation binding
+and uses the bound Service's selector to find a ready Registry Pod. The CLI refuses GC if it cannot
+verify the binding or find that Pod. Before cleanup, verify that the current kubeconfig context and
+Registry mode select the intended cluster and backend.
 
-Use an administrator environment with `kubectl`, `ac`, `curl`, pull access to critical images,
-and enough disk space to extract them. Select and verify the access path before changing Registry
-settings:
-
-- For an external endpoint, use the verified HTTPS hostname from
-  [Exposing the Registry](./exposing_the_registry.mdx).
-- For an internal-only Registry, run from a maintenance environment with cluster network and DNS
-  access. Use `image-registry.cpaas-system.svc:5000` and the Registry service CA. You do not need to
-  expose an external Ingress for cleanup.
-
-An administrator can obtain the internal service CA from the operand namespace:
+The examples use a Linux administrator environment with `kubectl`, `ac`, `curl`, and `crane`.
+Authenticate to the target cluster with a session or service account that has the required
+maintenance and image pull permissions. Allow enough disk space to download the critical images.
+Read the bound namespace for either access path and create a private working directory:
 
 ```bash
 REGISTRY_NAMESPACE="$(kubectl get configs.imageregistry.operator.alauda.io cluster \
@@ -551,21 +545,43 @@ test -n "$REGISTRY_NAMESPACE" || {
   echo "The Registry operand namespace binding is missing." >&2
   exit 1
 }
-kubectl -n "$REGISTRY_NAMESPACE" get configmap serviceca \
-  -o jsonpath='{.data.service-ca\.crt}' > registry-service-ca.crt
+REGISTRY_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-gc.XXXXXX")" || exit 1
 ```
 
-Set the endpoint and CA bundle for the selected path. The bundle must validate the endpoint's
-certificate chain and hostname. The examples pass it explicitly to `curl`. On Linux,
-`SSL_CERT_FILE` supplies it to each direct `ac` invocation. On macOS or Windows, add the CA to the
-client's system trust store before login and extraction. The environment variable does not replace
-that step. See [Configure client trust](./exposing_the_registry.mdx#configure-client-trust).
+Choose one of the following access paths before changing Registry settings.
+
+**External HTTPS endpoint:** Use the verified hostname from
+[Exposing the Registry](./exposing_the_registry.mdx) and the CA bundle for its certificate. Do not
+fetch the internal service CA for this path.
 
 ```bash
 REGISTRY_HOST='<registry-host>'
-REGISTRY_URL="https://$REGISTRY_HOST"
 REGISTRY_CA='/absolute/path/to/registry-ca.crt'
+```
 
+**Internal Service:** Run from a maintenance environment with cluster network and DNS access.
+Use the host and service CA from the bound operand namespace. You do not need to expose an
+external Ingress for cleanup.
+
+```bash
+REGISTRY_HOST="image-registry.${REGISTRY_NAMESPACE}.svc:5000"
+REGISTRY_CA="$REGISTRY_WORK_DIR/registry-service-ca.crt"
+kubectl -n "$REGISTRY_NAMESPACE" get configmap serviceca \
+  -o jsonpath='{.data.service-ca\.crt}' > "$REGISTRY_CA" || exit 1
+test -s "$REGISTRY_CA" || {
+  echo "The serviceca ConfigMap does not contain service-ca.crt." >&2
+  exit 1
+}
+```
+
+The CA bundle must validate the endpoint's certificate chain and hostname. The examples pass it
+explicitly to `curl` and use `SSL_CERT_FILE` for `ac` and `crane`. Keep certificate verification
+enabled. See [Configure client trust](./exposing_the_registry.mdx#configure-client-trust).
+
+Verify either access path in the same shell:
+
+```bash
+REGISTRY_URL="https://$REGISTRY_HOST"
 HTTP_STATUS="$(curl --silent --show-error --cacert "$REGISTRY_CA" \
   --output /dev/null --write-out '%{http_code}' "${REGISTRY_URL%/}/v2/")" || exit 1
 case "$HTTP_STATUS" in
@@ -573,36 +589,31 @@ case "$HTTP_STATUS" in
   *) echo "Registry endpoint check failed: HTTP $HTTP_STATUS" >&2; exit 1 ;;
 esac
 
-REGISTRY_AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-auth.XXXXXX")" || exit 1
-REGISTRY_AUTH_FILE="$REGISTRY_AUTH_DIR/config.json"
 SSL_CERT_FILE="$REGISTRY_CA" ac registry login \
-  --registry "$REGISTRY_HOST" --to "$REGISTRY_AUTH_FILE" || exit 1
+  --registry "$REGISTRY_HOST" --to "$REGISTRY_WORK_DIR/config.json" || exit 1
 VERIFY_IMAGE="$REGISTRY_HOST/team-a/demo@sha256:<digest>"
-VERIFY_PLATFORM=linux/amd64
 ```
 
 | Value | Description |
 | --- | --- |
-| `<registry-host>` | Verified external Registry host, or `image-registry.cpaas-system.svc:5000` from a maintenance environment that can reach it. Do not include a scheme or path. |
-| `REGISTRY_CA` | Absolute path to a PEM CA bundle that validates the selected endpoint. For the internal service, use the `registry-service-ca.crt` file obtained above. For a public certificate, you can use the workstation's system CA bundle. |
+| `REGISTRY_HOST` | Verified external Registry host (and port if needed), or `image-registry.${REGISTRY_NAMESPACE}.svc:5000` for the internal Service. Do not include a scheme or path. |
+| `REGISTRY_CA` | Absolute path to a PEM CA bundle that validates the selected endpoint. For a public external certificate, you can use the workstation's system CA bundle. |
 | `VERIFY_IMAGE` | Immutable reference to an image that must survive cleanup. Replace `team-a/demo` and the hexadecimal `<digest>` with a critical repository and digest. |
-| `VERIFY_PLATFORM` | Platform required by consumers, in `os/arch` form. |
 
 A `401` response is the expected unauthenticated challenge. It confirms reachability but does not
-establish permission. Extract the image to establish a baseline before entering maintenance:
+establish permission. Before entering maintenance, copy each critical image by digest to a fresh
+local OCI layout. With `--format=oci` and no `--platform` option, `crane` pulls all platform
+images in an index. Use the same image references before and after GC.
 
 ```bash
-VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-verify.XXXXXX")" || exit 1
-SSL_CERT_FILE="$REGISTRY_CA" ac image extract "$VERIFY_IMAGE" \
-  --filter-by-os="$VERIFY_PLATFORM" \
-  --path "/:$VERIFY_DIR" \
-  --registry-config="$REGISTRY_AUTH_FILE" || exit 1
+VERIFY_DIR="$(mktemp -d "$REGISTRY_WORK_DIR/verify.XXXXXX")" || exit 1
+DOCKER_CONFIG="$REGISTRY_WORK_DIR" SSL_CERT_FILE="$REGISTRY_CA" \
+  crane pull --format=oci "$VERIFY_IMAGE" "$VERIFY_DIR" || exit 1
 ```
 
-Expected result: the image filesystem is extracted successfully. Repeat with every critical image
-and required platform, each time using a fresh directory. Resolve any failure before cleanup.
-Keep these endpoint, authentication, and verification variables in the same shell throughout the
-maintenance procedure.
+Expected result: the copy succeeds and reads the manifests, image configs, and layers into the
+fresh layout. Resolve any failure before cleanup. Keep the endpoint, authentication, and
+verification variables in the same shell throughout the maintenance procedure.
 
 Record the current settings and suspend scheduled pruning to prevent overlapping cleanup:
 
@@ -662,21 +673,19 @@ Verify blob availability before restoring the previous settings.
 
 ### Verify Blob Availability \{#verify-blob-availability}
 
-Repeat the baseline check with the same immutable image reference and platform. Extract into a
-fresh directory to read the image layers without a local runtime cache:
+Repeat the full copy for every image digest checked before GC. Use a new directory each time so
+locally cached blobs cannot mask missing Registry data:
 
 ```bash
-VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-verify.XXXXXX")" || exit 1
-SSL_CERT_FILE="$REGISTRY_CA" ac image extract "$VERIFY_IMAGE" \
-  --filter-by-os="$VERIFY_PLATFORM" \
-  --path "/:$VERIFY_DIR" \
-  --registry-config="$REGISTRY_AUTH_FILE" || exit 1
+VERIFY_DIR="$(mktemp -d "$REGISTRY_WORK_DIR/verify.XXXXXX")" || exit 1
+DOCKER_CONFIG="$REGISTRY_WORK_DIR" SSL_CERT_FILE="$REGISTRY_CA" \
+  crane pull --format=oci "$VERIFY_IMAGE" "$VERIFY_DIR" || exit 1
 ```
 
-Expected result: extraction completes and writes the image filesystem to `$VERIFY_DIR`. Repeat for
-every critical image and required platform checked before cleanup. An `ac image info` inspection
-alone does not verify layer availability. Remove temporary authentication and image directories
-after verification and any investigation are complete.
+Expected result: every copy succeeds. Neither a metadata inspection nor a filesystem extraction
+proves that all blobs are readable. If credentials have expired, refresh them and repeat the copy.
+If verification fails, keep writers and scheduled pruning paused while investigating. Remove
+`$REGISTRY_WORK_DIR` and its temporary credentials and images once they are no longer needed.
 
 ### Restore the Previous Settings
 

@@ -97,6 +97,6 @@ yarn translate
 ### Notes
 
 * Do not manually edit files in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/); they are managed by the update script
-* The sync script appends ACP Registry guidance and links to the administrator command reference
+* The sync script checks the cloned AC source for the expected Cobra registrations, not a branch name. It adds guidance for `gc` and for the read-only `migrate metadata` and `migrate report` workflow independently. When the source registers `gc`, every synced manual page containing a confirmed `ac adm registry gc --confirm` example also gets an inline maintenance warning.
 * `index.mdx` in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/) is preserved by the sync process
 * If local preview output changes in the sidebar or navigation, restart `yarn dev`
