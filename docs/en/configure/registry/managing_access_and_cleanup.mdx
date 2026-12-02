@@ -8,8 +8,7 @@ i18n:
 # Managing Access and Cleanup
 
 These procedures cover Alauda Container Platform Registry and namespace administration: image
-access, usage reporting, pruning, garbage collection, recorded signature identity checks, and
-read-only assessment of legacy Registry storage before migration.
+access, usage reporting, pruning, garbage collection, and recorded signature identity checks.
 
 ## Task Index
 
@@ -20,12 +19,8 @@ read-only assessment of legacy Registry storage before migration.
 | [Check recorded signature identity](#verify-image-signatures) | An administrator needs to compare recorded identity claims or record an independently verified trust decision. |
 | [Prune images](#prune-images) | An administrator needs to remove unused image metadata, Registry references, and corresponding unreferenced blobs online, or prune metadata only. |
 | [Run Registry garbage collection](#run-registry-garbage-collection) | An administrator needs to collect unreferenced storage blobs, including old orphaned content, during separate maintenance. |
-| [Inspect legacy Registry metadata](#inspect-legacy-registry-metadata) | An administrator needs a read-only inventory of a mounted legacy filesystem before a protected Registry handoff. |
 
 ## Prerequisites
-
-These prerequisites apply to the cluster-connected tasks. For a local scan or report, see
-[Inspect legacy Registry metadata](#inspect-legacy-registry-metadata).
 
 - <Term name="productShort" /> Registry is installed and available.
 - You have `kubectl` and `ac` access to the target cluster.
@@ -36,9 +31,6 @@ These prerequisites apply to the cluster-connected tasks. For a local scan or re
   commands in a verified Registry Pod. Full maintenance also requires
   permission to update `Config/cluster` and `ImagePruner/cluster`.
 - For signature identity checks, you can `get` cluster-scoped `imagedigests.image.alauda.io`. Saving conditions or removing embedded signatures also requires `update` on that resource.
-
-For cluster-connected `ac` operations on this page, select the Operator-managed Registry backend.
-Skip this step if you are only scanning legacy storage or viewing a scan report.
 
 ```bash
 ac config set-registry-mode modern
@@ -466,53 +458,6 @@ For scheduled pruning, see [Configure scheduled image pruning](./setting_up_and_
 For recovery, restore both metadata and missing blobs from verified backups or republish from a
 trusted image source. Re-importing external metadata alone does not restore local blob data.
 
-## Inspect Legacy Registry Metadata \{#inspect-legacy-registry-metadata}
-
-`ac adm registry migrate metadata` scans a mounted legacy Distribution v2 filesystem before
-migration. It does not migrate images, change Registry storage, or write to the Image API. Use an
-AC version that lists `metadata` and `report` under `ac adm registry migrate --help`. The scan and
-report commands require local file permissions, not cluster credentials.
-
-Use this command from a host or container with read access to the legacy Registry volume. Mount
-it read-only and point `--root` at the absolute path containing `docker/registry/v2/repositories`,
-not at the `repositories` directory itself. For a consistent assessment, use a stable snapshot or
-coordinate a pause in writes: a read-only mount does not stop other clients from changing the source.
-The scanner does not connect to a Registry endpoint, the cluster, or an object-storage bucket. For
-other backends, ask technical support for the appropriate migration procedure.
-
-```bash
-ac adm registry migrate metadata \
-  --root=/var/lib/registry \
-  --backend=filesystem \
-  --dry-run \
-  --output=yaml \
-  --report-file=/var/tmp/legacy-registry-scan.json
-```
-
-Replace `/var/lib/registry` with your mount path. `--output=yaml` prints YAML to standard output;
-`--report-file` saves a separate JSON file. Choose a new path in a writable directory outside the
-Registry mount: the command refuses to overwrite an existing file. Use the same path when viewing
-the report.
-
-Review the report for repository and tag candidates, current digests, manifest media types, and
-issues such as repositories that need a mapping, unreadable links, or invalid manifests. A revision
-listed as unreferenced was not referenced by any current tag the scan could read in that repository.
-The report does not establish that it is safe to delete. The report is unsigned and is not a write permit or migration checkpoint.
-The scanner rejects `--apply` and `--dry-run=false`.
-
-To render a previously saved unsigned report without scanning the storage again, run:
-
-```bash
-ac adm registry migrate report \
-  --report-file=/var/tmp/legacy-registry-scan.json \
-  --output=table
-```
-
-The optional `--operation-id`, `--checkpoint-id`, `--epoch`, and `--source-identity` options only add
-handoff correlation fields. They must be supplied together and do not make the report trusted. Use the
-approved Registry migration procedure to perform any storage migration or metadata backfill; do not
-use this scan output as a substitute for that workflow.
-
 ## Run Registry Garbage Collection \{#run-registry-garbage-collection}
 
 `ac adm registry gc` performs full storage garbage collection in a Registry Pod, separately from
@@ -527,18 +472,11 @@ manifests. After metadata-only pruning, storage manifest links can still retain 
 
 ### Prepare the Maintenance Window
 
-Run `ac adm registry --help` and check that it lists `gc` before using this procedure. In `modern`
-mode, `ac adm registry gc` resolves the Registry operand namespace from the installation binding
-and uses the bound Service's selector to find a ready Registry Pod. The CLI refuses GC if it cannot
-verify the binding or find that Pod. Before cleanup, verify that the current kubeconfig context and
-Registry mode select the intended cluster and backend.
-
-The examples use a Linux administrator environment with `kubectl`, `ac`, `curl`, and `crane`.
-Install `crane` (the command-line tool from the go-containerregistry project,
-https://github.com/google/go-containerregistry) before you start. Authenticate to the target
-cluster with a session or service account that has the required maintenance and image pull
-permissions. Allow enough disk space to download the critical images. Read the bound namespace for
-either access path and create a private working directory:
+In `modern` mode, `ac adm registry gc` selects the Registry Pod for the current cluster. Before
+cleanup, verify the current kubeconfig context and Registry mode select the intended cluster and
+backend. Authenticate to the target cluster with a session or service account that has the required
+maintenance and image pull permissions. Allow enough disk space to extract the critical images. Read
+the Registry namespace for either access path:
 
 ```bash
 REGISTRY_NAMESPACE="$(kubectl get configs.imageregistry.operator.alauda.io cluster \
@@ -547,43 +485,32 @@ test -n "$REGISTRY_NAMESPACE" || {
   echo "The Registry operand namespace binding is missing." >&2
   exit 1
 }
-REGISTRY_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-gc.XXXXXX")" || exit 1
 ```
 
-Choose one of the following access paths before changing Registry settings.
-
-**External HTTPS endpoint:** Use the verified hostname from
-[Exposing the Registry](./exposing_the_registry.mdx) and the CA bundle for its certificate. Do not
-fetch the internal service CA for this path.
+Use the verified hostname from [Exposing the Registry](./exposing_the_registry.mdx) and the CA
+bundle for its certificate. For an internal-only Registry, run from a maintenance environment with
+cluster network and DNS access, use `image-registry.${REGISTRY_NAMESPACE}.svc:5000`, and retrieve
+the service CA from the Registry namespace:
 
 ```bash
 REGISTRY_HOST='<registry-host>'
 REGISTRY_CA='/absolute/path/to/registry-ca.crt'
+# For the internal Service, use:
+# REGISTRY_HOST="image-registry.${REGISTRY_NAMESPACE}.svc:5000"
+# REGISTRY_CA='/absolute/path/to/registry-service-ca.crt'
+# kubectl -n "$REGISTRY_NAMESPACE" get configmap serviceca \
+#   -o jsonpath='{.data.service-ca\.crt}' > "$REGISTRY_CA"
 ```
 
-**Internal Service:** Run from a maintenance environment with cluster network and DNS access.
-Use the host and service CA from the bound operand namespace. You do not need to expose an
-external Ingress for cleanup.
+The CA bundle must validate the endpoint's certificate chain and hostname. Keep certificate
+verification enabled. See [Configure client trust](./exposing_the_registry.mdx#configure-client-trust).
 
-```bash
-REGISTRY_HOST="image-registry.${REGISTRY_NAMESPACE}.svc:5000"
-REGISTRY_CA="$REGISTRY_WORK_DIR/registry-service-ca.crt"
-kubectl -n "$REGISTRY_NAMESPACE" get configmap serviceca \
-  -o jsonpath='{.data.service-ca\.crt}' > "$REGISTRY_CA" || exit 1
-test -s "$REGISTRY_CA" || {
-  echo "The serviceca ConfigMap does not contain service-ca.crt." >&2
-  exit 1
-}
-```
-
-The CA bundle must validate the endpoint's certificate chain and hostname. The examples pass it
-explicitly to `curl` and use `SSL_CERT_FILE` for `ac` and `crane`. Keep certificate verification
-enabled. See [Configure client trust](./exposing_the_registry.mdx#configure-client-trust).
-
-Verify either access path in the same shell:
+Verify the access path in the same shell:
 
 ```bash
 REGISTRY_URL="https://$REGISTRY_HOST"
+REGISTRY_AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-auth.XXXXXX")" || exit 1
+REGISTRY_AUTH_FILE="$REGISTRY_AUTH_DIR/config.json"
 HTTP_STATUS="$(curl --silent --show-error --cacert "$REGISTRY_CA" \
   --output /dev/null --write-out '%{http_code}' "${REGISTRY_URL%/}/v2/")" || exit 1
 case "$HTTP_STATUS" in
@@ -592,8 +519,9 @@ case "$HTTP_STATUS" in
 esac
 
 SSL_CERT_FILE="$REGISTRY_CA" ac registry login \
-  --registry "$REGISTRY_HOST" --to "$REGISTRY_WORK_DIR/config.json" || exit 1
+  --registry "$REGISTRY_HOST" --to "$REGISTRY_AUTH_FILE" || exit 1
 VERIFY_IMAGE="$REGISTRY_HOST/team-a/demo@sha256:<digest>"
+VERIFY_PLATFORM=linux/amd64
 ```
 
 | Value | Description |
@@ -603,19 +531,20 @@ VERIFY_IMAGE="$REGISTRY_HOST/team-a/demo@sha256:<digest>"
 | `VERIFY_IMAGE` | Immutable reference to an image that must survive cleanup. Replace `team-a/demo` and the hexadecimal `<digest>` with a critical repository and digest. |
 
 A `401` response is the expected unauthenticated challenge. It confirms reachability but does not
-establish permission. Before entering maintenance, copy each critical image by digest to a fresh
-local OCI layout. With `--format=oci` and no `--platform` option, `crane` pulls all platform
-images in an index. Use the same image references before and after GC.
+establish permission. Extract the image to establish a baseline before entering maintenance:
 
 ```bash
-VERIFY_DIR="$(mktemp -d "$REGISTRY_WORK_DIR/verify.XXXXXX")" || exit 1
-DOCKER_CONFIG="$REGISTRY_WORK_DIR" SSL_CERT_FILE="$REGISTRY_CA" \
-  crane pull --format=oci "$VERIFY_IMAGE" "$VERIFY_DIR" || exit 1
+VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-verify.XXXXXX")" || exit 1
+SSL_CERT_FILE="$REGISTRY_CA" ac image extract "$VERIFY_IMAGE" \
+  --filter-by-os="$VERIFY_PLATFORM" \
+  --path "/:$VERIFY_DIR" \
+  --registry-config="$REGISTRY_AUTH_FILE" || exit 1
 ```
 
-Expected result: the copy succeeds and reads the manifests, image configs, and layers into the
-fresh layout. Resolve any failure before cleanup. Keep the endpoint, authentication, and
-verification variables in the same shell throughout the maintenance procedure.
+Expected result: the image filesystem is extracted successfully. Repeat with every critical image
+and required platform, each time using a fresh directory. Resolve any failure before cleanup.
+Keep these endpoint, authentication, and verification variables in the same shell throughout the
+maintenance procedure.
 
 Record the current settings and suspend scheduled pruning to prevent overlapping cleanup:
 
@@ -657,11 +586,9 @@ ac adm registry gc
 Expected result:
 
 - The command previews eligible unreferenced blobs and does not delete them.
-- The displayed Registry mode and Pod match the intended backend and namespace.
 
-Review the preview before confirming. If the mode or Pod is not the one you intended, stop and
-check the kubeconfig context and Registry mode. Leave read-only mode and writer isolation in place
-while running confirmed garbage collection:
+Run registry garbage collection only after reviewing the preview. Leave read-only mode and writer
+isolation in place while running confirmed garbage collection:
 
 ```bash
 ac adm registry gc --confirm
@@ -675,19 +602,20 @@ Verify blob availability before restoring the previous settings.
 
 ### Verify Blob Availability \{#verify-blob-availability}
 
-Repeat the full copy for every image digest checked before GC. Use a new directory each time so
-locally cached blobs cannot mask missing Registry data:
+Repeat the baseline check with the same immutable image reference and platform. Extract into a
+fresh directory to read the image layers without a local runtime cache:
 
 ```bash
-VERIFY_DIR="$(mktemp -d "$REGISTRY_WORK_DIR/verify.XXXXXX")" || exit 1
-DOCKER_CONFIG="$REGISTRY_WORK_DIR" SSL_CERT_FILE="$REGISTRY_CA" \
-  crane pull --format=oci "$VERIFY_IMAGE" "$VERIFY_DIR" || exit 1
+VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-verify.XXXXXX")" || exit 1
+SSL_CERT_FILE="$REGISTRY_CA" ac image extract "$VERIFY_IMAGE" \
+  --filter-by-os="$VERIFY_PLATFORM" \
+  --path "/:$VERIFY_DIR" \
+  --registry-config="$REGISTRY_AUTH_FILE" || exit 1
 ```
 
-Expected result: every copy succeeds. Neither a metadata inspection nor a filesystem extraction
-proves that all blobs are readable. If credentials have expired, refresh them and repeat the copy.
-If verification fails, keep writers and scheduled pruning paused while investigating. Remove
-`$REGISTRY_WORK_DIR` and its temporary credentials and images once they are no longer needed.
+Expected result: extraction completes and writes the image filesystem to `$VERIFY_DIR`. Repeat for
+every critical image and required platform checked before cleanup. Remove temporary authentication
+and image directories after verification and any investigation are complete.
 
 ### Restore the Previous Settings
 

@@ -40,13 +40,13 @@ This command runs:
 node scripts/update-ac-manual.js
 ```
 
-When you use `yarn update-ac-manual`, the repository sync pulls the `release-1.0` branch from `git@gitlab-ce.alauda.cn:alauda/ac.git` by default.
+When you use `yarn update-ac-manual`, the repository sync pulls the `main` branch from `git@code.alauda.io:acp/ac.git` by default.
 
 ### What the Sync Script Does
 
 The update script uses the following locations:
 
-* Source repository: `git@gitlab-ce.alauda.cn:alauda/ac.git`
+* Source repository: `git@code.alauda.io:acp/ac.git`
 * Temporary clone directory: `local/temp-ac-clone`
 * Source manual directory inside the AC repository: `manual/`
 * Target directory in this repository: `docs/en/ui/cli_tools/ac/`
@@ -62,7 +62,7 @@ The workflow is:
 
 ### Updating from a Different Branch
 
-If you need to sync from a branch other than `release-1.0`, pass the branch name as an argument:
+If you need to sync from a branch other than `main`, pass the branch name as an argument:
 
 ```bash
 yarn update-ac-manual <branch>
@@ -76,7 +76,7 @@ node scripts/update-ac-manual.js <branch>
 
 Replace `<branch>` with the branch name you want to pull from.
 
-If you run `node scripts/update-ac-manual.js` without a branch argument, the script defaults to `release-1.0`.
+If you run `node scripts/update-ac-manual.js` without a branch argument, the script defaults to `main`.
 
 ### Recommended Verification Steps
 
@@ -97,6 +97,5 @@ yarn translate
 ### Notes
 
 * Do not manually edit files in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/); they are managed by the update script
-* The sync script checks the cloned AC source for the expected Cobra registrations, not a branch name. It adds guidance for `gc` and for the read-only `migrate metadata` and `migrate report` workflow independently. When the source registers `gc`, every synced manual page containing a confirmed `ac adm registry gc --confirm` example also gets an inline maintenance warning.
 * `index.mdx` in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/) is preserved by the sync process
 * If local preview output changes in the sidebar or navigation, restart `yarn dev`
