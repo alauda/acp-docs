@@ -97,5 +97,6 @@ yarn translate
 ### Notes
 
 * Do not manually edit files in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/); they are managed by the update script
+* The sync script appends ACP Registry guidance and links to the administrator command reference
 * `index.mdx` in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/) is preserved by the sync process
 * If local preview output changes in the sidebar or navigation, restart `yarn dev`

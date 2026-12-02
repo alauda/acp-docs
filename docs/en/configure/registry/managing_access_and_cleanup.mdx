@@ -8,7 +8,8 @@ i18n:
 # Managing Access and Cleanup
 
 These procedures cover Alauda Container Platform Registry and namespace administration: image
-access, usage reporting, pruning, garbage collection, and recorded signature identity checks.
+access, usage reporting, pruning, garbage collection, recorded signature identity checks, and
+read-only assessment of legacy Registry storage before migration.
 
 ## Task Index
 
@@ -19,8 +20,12 @@ access, usage reporting, pruning, garbage collection, and recorded signature ide
 | [Check recorded signature identity](#verify-image-signatures) | An administrator needs to compare recorded identity claims or record an independently verified trust decision. |
 | [Prune images](#prune-images) | An administrator needs to remove unused image metadata, Registry references, and corresponding unreferenced blobs online, or prune metadata only. |
 | [Run Registry garbage collection](#run-registry-garbage-collection) | An administrator needs to collect unreferenced storage blobs, including old orphaned content, during separate maintenance. |
+| [Inspect legacy Registry metadata](#inspect-legacy-registry-metadata) | An administrator needs a read-only inventory of a mounted legacy filesystem before a protected Registry handoff. |
 
 ## Prerequisites
+
+These prerequisites apply to the cluster-connected tasks. For a local scan or report, see
+[Inspect legacy Registry metadata](#inspect-legacy-registry-metadata).
 
 - <Term name="productShort" /> Registry is installed and available.
 - You have `kubectl` and `ac` access to the target cluster.
@@ -32,7 +37,8 @@ access, usage reporting, pruning, garbage collection, and recorded signature ide
   permission to update `Config/cluster` and `ImagePruner/cluster`.
 - For signature identity checks, you can `get` cluster-scoped `imagedigests.image.alauda.io`. Saving conditions or removing embedded signatures also requires `update` on that resource.
 
-Select the Operator-managed Registry backend before using the `ac` administrative commands:
+For cluster-connected `ac` operations on this page, select the Operator-managed Registry backend.
+Skip this step if you are only scanning legacy storage or viewing a scan report.
 
 ```bash
 ac config set-registry-mode modern
@@ -460,6 +466,53 @@ For scheduled pruning, see [Configure scheduled image pruning](./setting_up_and_
 For recovery, restore both metadata and missing blobs from verified backups or republish from a
 trusted image source. Re-importing external metadata alone does not restore local blob data.
 
+## Inspect Legacy Registry Metadata \{#inspect-legacy-registry-metadata}
+
+`ac adm registry migrate metadata` scans a mounted legacy Distribution v2 filesystem before
+migration. It does not migrate images, change Registry storage, or write to the Image API. Use an
+AC version that lists `metadata` and `report` under `ac adm registry migrate --help`. The scan and
+report commands require local file permissions, not cluster credentials.
+
+Use this command from a host or container with read access to the legacy Registry volume. Mount
+it read-only and point `--root` at the absolute path containing `docker/registry/v2/repositories`,
+not at the `repositories` directory itself. For a consistent assessment, use a stable snapshot or
+coordinate a pause in writes: a read-only mount does not stop other clients from changing the source.
+The scanner does not connect to a Registry endpoint, the cluster, or an object-storage bucket. For
+other backends, ask technical support for the appropriate migration procedure.
+
+```bash
+ac adm registry migrate metadata \
+  --root=/var/lib/registry \
+  --backend=filesystem \
+  --dry-run \
+  --output=yaml \
+  --report-file=/var/tmp/legacy-registry-scan.json
+```
+
+Replace `/var/lib/registry` with your mount path. `--output=yaml` prints YAML to standard output;
+`--report-file` saves a separate JSON file. Choose a new path in a writable directory outside the
+Registry mount: the command refuses to overwrite an existing file. Use the same path when viewing
+the report.
+
+Review the report for repository and tag candidates, current digests, manifest media types, and
+issues such as repositories that need a mapping, unreadable links, or invalid manifests. A revision
+listed as unreferenced has no current tag in that repository; the report does not establish that
+it is safe to delete. The report is unsigned and is not a write permit or migration checkpoint.
+The scanner rejects `--apply` and `--dry-run=false`.
+
+To render a previously saved unsigned report without scanning the storage again, run:
+
+```bash
+ac adm registry migrate report \
+  --report-file=/var/tmp/legacy-registry-scan.json \
+  --output=table
+```
+
+The optional `--operation-id`, `--checkpoint-id`, `--epoch`, and `--source-identity` options only add
+handoff correlation fields. They must be supplied together and do not make the report trusted. Use the
+approved Registry migration procedure to perform any storage migration or metadata backfill; do not
+use this scan output as a substitute for that workflow.
+
 ## Run Registry Garbage Collection \{#run-registry-garbage-collection}
 
 `ac adm registry gc` performs full storage garbage collection in a Registry Pod, separately from
@@ -474,9 +527,10 @@ manifests. After metadata-only pruning, storage manifest links can still retain 
 
 ### Prepare the Maintenance Window
 
-`ac adm registry gc` resolves the Registry operand namespace from the installation binding, even
-when Registry mode is selected explicitly. It uses the bound Service's complete selector to find
-a ready Registry Pod. The CLI refuses GC if it cannot verify the binding or find that Pod.
+In `modern` mode, `ac adm registry gc` resolves the Registry operand namespace from the
+installation binding and uses the bound Service's selector to find a ready Registry Pod. The CLI
+refuses GC if it cannot verify the binding or find that Pod. Before cleanup, verify that the
+current kubeconfig context and Registry mode select the intended cluster and backend.
 
 Use an administrator environment with `kubectl`, `ac`, `curl`, pull access to critical images,
 and enough disk space to extract them. Select and verify the access path before changing Registry
@@ -590,8 +644,11 @@ ac adm registry gc
 Expected result:
 
 - The command previews eligible unreferenced blobs and does not delete them.
+- The displayed Registry mode and Pod match the intended backend and namespace.
 
-Run registry garbage collection only after reviewing the preview:
+Review the preview before confirming. If the mode or Pod is not the one you intended, stop and
+check the kubeconfig context and Registry mode. Leave read-only mode and writer isolation in place
+while running confirmed garbage collection:
 
 ```bash
 ac adm registry gc --confirm

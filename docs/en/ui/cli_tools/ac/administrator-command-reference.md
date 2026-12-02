@@ -274,3 +274,17 @@ ac adm upgrade status --cluster=workload-a
 # Review the full controller-reported details
 ac adm upgrade status --verbose
 ```
+
+## Registry administration
+
+If your version of AC includes `ac adm registry`, run `ac adm registry --help` to list its
+internal Registry administrator commands.
+
+- `ac adm registry gc` previews unreferenced Registry blobs by default. Before using `--confirm`,
+  follow [Run Registry garbage collection](../../../configure/registry/managing_access_and_cleanup.mdx#run-registry-garbage-collection)
+  to verify the target Pod, enable read-only mode, and stop concurrent writes.
+- For AC versions that provide `ac adm registry migrate`, use
+  `ac adm registry migrate metadata` to scan a read-only mount of a legacy Distribution v2
+  filesystem and `ac adm registry migrate report` to view the saved JSON report. These are local
+  commands and do not require cluster credentials. Neither migrates images or writes to the Image API. See
+  [Inspect legacy Registry metadata](../../../configure/registry/managing_access_and_cleanup.mdx#inspect-legacy-registry-metadata).

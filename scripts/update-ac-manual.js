@@ -14,6 +14,27 @@ const TEMP_DIR = join(projectRoot, 'local', 'temp-ac-clone');
 const AC_MANUAL_SOURCE = join(TEMP_DIR, 'manual');
 const AC_DOCS_TARGET = join(projectRoot, 'docs', 'en', 'ui', 'cli_tools', 'ac');
 
+const ADMIN_REFERENCE = 'administrator-command-reference.md';
+const REGISTRY_GUIDANCE = [
+  '## Registry administration',
+  '',
+  'If your version of AC includes `ac adm registry`, run `ac adm registry --help` to list its',
+  'internal Registry administrator commands.',
+  '',
+  '- `ac adm registry gc` previews unreferenced Registry blobs by default. Before using `--confirm`,',
+  '  follow [Run Registry garbage collection](../../../configure/registry/managing_access_and_cleanup.mdx#run-registry-garbage-collection)',
+  '  to verify the target Pod, enable read-only mode, and stop concurrent writes.',
+  '- For AC versions that provide `ac adm registry migrate`, use',
+  '  `ac adm registry migrate metadata` to scan a read-only mount of a legacy Distribution v2',
+  '  filesystem and `ac adm registry migrate report` to view the saved JSON report. These are local',
+  '  commands and do not require cluster credentials. Neither migrates images or writes to the Image API. See',
+  '  [Inspect legacy Registry metadata](../../../configure/registry/managing_access_and_cleanup.mdx#inspect-legacy-registry-metadata).',
+].join('\n');
+
+function addRegistryGuidance(manual) {
+  return `${manual.trimEnd()}\n\n${REGISTRY_GUIDANCE}\n`;
+}
+
 async function checkGitAvailable() {
   try {
     execSync('git --version', { stdio: 'ignore' });
@@ -135,7 +156,12 @@ async function copyAndRenameFiles() {
       const stats = await fs.stat(sourcePath);
       
       if (stats.isFile()) {
-        await fs.copyFile(sourcePath, targetPath);
+        if (fileInfo.newName === ADMIN_REFERENCE) {
+          const manual = await fs.readFile(sourcePath, 'utf8');
+          await fs.writeFile(targetPath, addRegistryGuidance(manual), 'utf8');
+        } else {
+          await fs.copyFile(sourcePath, targetPath);
+        }
         if (fileInfo.shouldRename) {
           console.log(`Copied and renamed: ${fileInfo.originalName} -> ${fileInfo.newName}`);
         } else {
@@ -196,4 +222,4 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   main();
 }
 
-export { main };
+export { addRegistryGuidance, main };
