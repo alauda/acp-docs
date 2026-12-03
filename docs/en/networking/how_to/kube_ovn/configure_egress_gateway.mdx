@@ -19,7 +19,7 @@ Use Egress Gateway when you need:
 Main capabilities:
 
 - Active-Active high availability through ECMP, with horizontal throughput scaling
-- Fast failover through BFD, typically in less than 1 second
+- Failover through BFD. Detection time is about `(multiplier + 1) * max(minRX, minTX)`
 - Support for IPv4, IPv6, and dual-stack environments
 - Fine-grained traffic matching through NamespaceSelector and PodSelector
 - Flexible scheduling through node selectors and tolerations
@@ -38,8 +38,8 @@ For centralized mode details, refer to [Configure Centralized Gateway](./configu
 | --- | --- | --- |
 | Granularity | Fine-grained control by `selectors` and `policies` (Namespace/Pod/Subnet/IPBlock). | Applied at subnet level (`gatewayType: centralized`). |
 | Egress Address Source | Uses dedicated gateway Pods with external subnet IPs. | Uses designated gateway nodes; with `natOutgoing: true`, egress uses node IPs. |
-| Data Path | Traffic is routed to VPC Egress Gateway Pods, then SNATed to the external network. | Traffic is routed to designated nodes (`ovn0`) and then forwarded by host routing/NAT rules. |
-| HA and Failover | Active-Active ECMP; supports BFD fast failover (sub-second). | Supports ECMP and primary-backup; failover is generally slower than BFD-based Egress Gateway. |
+| Data Path | Selected traffic is routed to VPC Egress Gateway Pods and leaves through the external interface. When SNAT applies, the outside sees the gateway external address. | Traffic is routed to designated nodes (`ovn0`) and then forwarded by host routing/NAT rules. |
+| HA and Failover | Active-Active ECMP. Failover time follows the BFD settings, about `(multiplier + 1) * max(minRX, minTX)`. | Supports ECMP and primary-backup. Failover is generally slower than BFD-based Egress Gateway. |
 | Scheduling Control | Supports node scheduling controls for gateway workloads (`nodeSelector`, `tolerations`). | Gateway nodes are selected by `gatewayNode` or `gatewayNodeSelectors`. |
 | Typical Use Cases | Tenant-level or workload-level egress isolation, fine-grained policy control, higher performance and faster failover. | Simpler subnet-level fixed-source egress, auditing, IP allowlists, and firewall source-IP management. |
 
@@ -52,27 +52,26 @@ Selection guidance:
 
 An Egress Gateway runs as one or more Pods. Each Pod uses two network interfaces:
 
-- One interface connects to the overlay network inside the cluster.
-- The other interface connects to the external underlay network.
+- One interface connects to the VPC network.
+- The other interface connects to the external network through an additional network. The additional network comes from a NetworkAttachmentDefinition and its subnet. This example uses a Kube-OVN underlay subnet.
 
-Traffic from selected Pods is first forwarded to the gateway Pods and then sent to the external network through the underlay interface.
+Selected traffic is forwarded to the gateway Pods and leaves through the external interface. When SNAT applies, the outside sees the gateway external address.
 
 <img
   style={{ display: 'block', marginLeft: 'auto', marginRight: 'auto' }}
   src="../../networking_assets/egress-gateway-1.png"
 />
 
-Each Egress Gateway instance registers its address in the OVN routing table.
-When a Pod in the overlay network accesses the external network, OVN uses source-address hashing to distribute traffic across multiple gateway instances.
-This provides load balancing and lets throughput scale horizontally as more instances are added.
+Selected outbound traffic is spread across the healthy gateway Pods.
+Adding Pods can increase throughput.
 
 <img
   style={{ display: 'block', marginLeft: 'auto', marginRight: 'auto' }}
   src="../../networking_assets/egress-gateway-2.png"
 />
 
-OVN can use BFD to probe multiple gateway instances.
-If one instance fails, OVN marks the corresponding route as unavailable and quickly redirects traffic to a healthy instance.
+BFD moves traffic to the remaining Pods after a gateway Pod fails.
+The check only watches the gateway Pods, so an external switch or gateway failure does not move the traffic.
 
 <img
   style={{ display: 'block', marginLeft: 'auto', marginRight: 'auto' }}
@@ -84,7 +83,7 @@ If one instance fails, OVN marks the corresponding route as unavailable and quic
 Before you start, make sure the following prerequisites are met:
 
 - _Multus CNI Plugin_ __MUST__ already be installed on the cluster.
-- The external underlay network, VLAN, and bridge network are already planned and available.
+- The external additional network is planned. This example uses a Kube-OVN underlay subnet, so its VLAN and bridge must already exist.
 - You have identified which workloads should use the gateway and whether they require SNAT.
 
 To install _Multus CNI Plugin_, refer to [Deploying the Multus CNI Plugin](./multiple_networks#deploying-the-multus-cni-plugin).
@@ -113,8 +112,14 @@ Before creating the gateway, prepare the following resources:
 
 The following example uses a Kube-OVN underlay subnet as the external network.
 
-:::note
-  This example assumes that the bridge network and VLAN resource `external-vlan` have already been created for the underlay network.
+:::warning
+  The names in this example are local to this page: NetworkAttachmentDefinition `underlay-ext`, Subnet `underlay-ext`, and Vlan `external-vlan`.
+  Create the bridge, ProviderNetwork, and Vlan first, then use those exact names here.
+  Do not copy names from the other underlay pages into this example.
+  The physical-network page uses VLAN 74, `ens224`, and `192.168.74.254`.
+  The subnet page uses `test-vlan` and `11.1.0.0/23`.
+  `master`, `cidrBlock`, and `gateway` must be the real external network on the node.
+  Do not copy `172.17.0.0/16` if it overlaps docker0 or another existing prefix.
 :::
 
 ```yaml
@@ -226,7 +231,7 @@ spec:
 3. Internal subnet that connects to the internal network. The subnet MUST be an overlay subnet in the same VPC and have enough free IPs for the gateway instances.
 If not specified, the gateway Pods will use the default internal subnet of the VPC.
 4. External subnet that connects to the external network.
-5. External IPs used by the gateway Pods on the underlay network. Each gateway instance is allocated one IP from this list.
+5. Addresses used by the gateway Pods on the external network. Each gateway instance is allocated one IP from this list.
 These IPs MUST be within the CIDR of the external subnet and should be included in the `excludeIps` range of the subnet.
 It's recommended to reserve _.spec.replicas + 1_ IPs so that a gateway Pod can still obtain an IP in edge cases.
 6. Resource requests and limits for each VPC Egress Gateway instance.
@@ -234,24 +239,34 @@ If not specified, the default resource requests and limits defined in the VPC Eg
 7. Node selectors used for scheduling the VPC Egress Gateway instances.
 8. Tolerations used for scheduling the VPC Egress Gateway instances.
 9. Namespace selectors and Pod selectors used to select Pods that access the external network via the VPC Egress Gateway.
-10. Policies for the VPC Egress Gateway, including SNAT and subnets/ipBlocks to be applied.
+10. Policies select which outbound traffic uses this gateway. `selectors` and `policies` both apply. `ipBlocks` lists source address ranges. `subnets` lists subnet names and has the same result as writing those subnets' current CIDRs in `ipBlocks`.
 11. Whether to enable SNAT for the policy.
-12. Subnets to which the policy applies.
-13. IP blocks to which the policy applies.
+12. Subnet names whose Pods leave through this gateway. The address seen outside follows this policy's `snat` setting. If a subnet does not exist or is not ready, the gateway does not become ready.
+13. Source address ranges whose outbound traffic leaves through this gateway. The address seen outside follows this policy's `snat` setting.
 
 </Callouts>
 
 This example creates a VPC Egress Gateway named _gateway1_ in the `default` namespace.
-Traffic that matches the selectors and policies is forwarded through the external subnet _underlay-ext_.
-In this example, that includes:
+`selectors` and `policies` match independently.
+Traffic matches if it hits either one, and is then forwarded through _underlay-ext_.
+This page does not create `ns1`, `ns2`, `subnet1`, or `10.18.0.0/16`.
+`ns1` and `ns2` are selector namespaces. If they do not exist, those selectors match nothing and `READY` can still be `true`.
+`subnet1` is resolved to its current CIDR. If that Subnet does not exist or is not validated, reconciliation fails and `READY` stays `false`.
+In this example, the independent matches are:
 
 - Pods in the _ns1_ namespace
 - Pods in the _ns2_ namespace with the label `app: myapp`
-- Traffic related to the _subnet1_ subnet
-- Traffic related to the CIDR _10.18.0.0/16_
+- Pods in overlay subnet _subnet1_ reach the external network through this gateway. The address seen outside follows this policy's `snat` setting
+- Outbound traffic from _10.18.0.0/16_ leaves through this gateway. Because `snat` is false, the external network still sees the original Pod IP
+
+A subnet name matches outbound traffic from that subnet's current CIDR. An `ipBlocks` entry matches outbound traffic from that source range. In both cases the traffic leaves through the gateway, and the address seen outside follows the policy's `snat` setting.
+A Pod selected by `selectors` is still not redirected if that traffic leaves through the Pod's own additional NIC instead of the VPC network.
+Pods that match neither `selectors` nor `policies` keep the original egress path.
+The `snat: false` policy forwards `10.18.0.0/16` without NAT, so the external network must route that prefix back.
 
 :::note
   Pods matching _.spec.selectors_ are always SNATed by the gateway.
+  `READY=true` means the gateway Pods have addresses and reconciliation finished.
 :::
 
 ### Step 3: Validate the Gateway
@@ -346,7 +361,15 @@ $ kubectl exec -n default gateway1-b9f8b4448-76lhm -c gateway -- iptables -t nat
 -A VEG-MASQUERADE -j MASQUERADE --random-fully
 ```
 
-#### 3. Confirm traffic forwarding
+#### 3. Confirm the workload source address
+
+`READY=true` is not enough.
+Create a Pod in an existing matched namespace, for example `ns1`, on an overlay subnet of `ovn-cluster`.
+From that Pod, send traffic to an external address, then capture it on the gateway external NIC.
+The source address must be an address in `status.externalIPs`.
+A Pod IP or a node IP means the gateway policy did not carry that flow.
+
+#### 4. Confirm traffic forwarding
 
 Capture packets in the gateway Pod to confirm that traffic is forwarded through the gateway:
 
@@ -364,7 +387,7 @@ tcpdump: listening on any, link-type LINUX_SLL2 (Linux cooked v2), snapshot leng
     172.17.0.1 > 10.17.0.9: ICMP echo reply, id 37989, seq 0, length 64
 ```
 
-#### 4. Confirm OVN routing policies
+#### 5. Confirm OVN routing policies
 
 OVN Logical Router policies are created automatically for the selected traffic:
 
@@ -389,8 +412,8 @@ Routing Policies
 
 <Callouts>
 
-1. Logical Router Policy used by the VPC Egress Gateway to forward traffic matched by _.spec.policies_.
-2. Logical Router Policy used by the VPC Egress Gateway to forward traffic matched by _.spec.selectors_.
+1. Traffic selected by policies leaves through the gateway. The listed gateway address should be one of `status.internalIPs`.
+2. Traffic selected by selectors leaves through the gateway. The listed gateway address should be one of `status.internalIPs`.
 
 </Callouts>
 
@@ -479,8 +502,8 @@ In this example, the direction is relative to the selected namespaces or workloa
 
 ### Optional: Enable BFD-based High Availability
 
-BFD-based failover depends on the VPC BFD LRP.
-Enable it in the following order.
+BFD moves traffic away from a failed gateway Pod.
+Enable `bfdPort` on the VPC first. This adds a probe address and leaves existing Pod networks and the current egress path unchanged.
 
 #### 1. Enable a BFD Port on the VPC
 
@@ -539,6 +562,16 @@ router 0c1d1e8f-4c86-4d96-88b2-c4171c7ff824 (ovn-cluster)
 
 #### 2. Enable BFD on the VPC Egress Gateway
 
+The following manifest is an alternative to _gateway1_, not a second gateway to apply after it.
+Do not create both unless you intend two independent gateways.
+This example uses external IPs `172.17.0.14` through `172.17.0.16` and source prefix `10.19.0.0/16`, so it does not reuse _gateway1_'s external IPs or `10.18.0.0/16`.
+Reusing those values causes an address conflict or an overlapping source match that is not merged.
+`10.19.0.0/16` must be a source range actually used by workloads in this VPC. If no workload uses it, the policy matches nothing while `READY` can still be `true`.
+
+BFD checks whether each gateway Pod can still forward traffic.
+An external switch or gateway failure does not move traffic to another Pod.
+When BFD is enabled and no gateway Pod is available, selected traffic is dropped.
+
 Then enable BFD on the VPC Egress Gateway by setting _.spec.bfd.enabled_ to _true_:
 
 ```yaml
@@ -553,9 +586,9 @@ spec:
   internalSubnet: ovn-default # [!code callout]
   externalSubnet: underlay-ext # [!code callout]
   externalIPs: # [!code callout]
-    - 172.17.0.11
-    - 172.17.0.12
-    - 172.17.0.13
+    - 172.17.0.14
+    - 172.17.0.15
+    - 172.17.0.16
   bfd:
     enabled: true # [!code callout]
     minRX: 100 # [!code callout]
@@ -564,7 +597,7 @@ spec:
   policies:
     - snat: true
       ipBlocks:
-        - 10.18.0.0/16
+        - 10.19.0.0/16
 ```
 
 <Callouts>
@@ -581,11 +614,11 @@ spec:
 </Callouts>
 
 This example creates a VPC Egress Gateway named _gateway2_ with two replicas and BFD enabled.
-If one instance fails, the BFD session goes down, OVN marks the route as unavailable, and redirects traffic to the healthy instance.
+If one gateway Pod fails, selected traffic moves to a remaining healthy Pod.
 
 Failover detection time depends on the BFD settings.
 Use the following formula: _break time = (multiplier + 1) * max(minRX, minTX)_.
-With this sample configuration, failover detection is approximately 500-600 ms.
+With this sample configuration, failover detection is about 600 ms.
 
 In environments with poor network quality or frequent link jitter, a 100 ms BFD interval might be too sensitive.
 You can increase _.spec.bfd.minRX_ and _.spec.bfd.minTX_ to 500-1000 ms to reduce false failure detection and frequent failover.
@@ -602,7 +635,7 @@ Check the VPC Egress Gateway status:
 ```shell
 $ kubectl get veg -n default gateway2 -o wide
 NAME       VPC           REPLICAS   BFD ENABLED   EXTERNAL SUBNET   PHASE       READY   INTERNAL IPS                  EXTERNAL IPS                    WORKING NODES       AGE
-gateway2   ovn-cluster   2          true          underlay-ext      Completed   true    ["10.16.0.12","10.16.0.13"]   ["172.17.0.11","172.17.0.12"]   ["node1","node2"]   58s
+gateway2   ovn-cluster   2          true          underlay-ext      Completed   true    ["10.16.0.12","10.16.0.13"]   ["172.17.0.14","172.17.0.15"]   ["node1","node2"]   58s
 
 $ kubectl get pod -n default -l ovn.kubernetes.io/vpc-egress-gateway=gateway2 -o wide
 NAME                       READY   STATUS    RESTARTS   AGE     IP           NODE    NOMINATED NODE   READINESS GATES
