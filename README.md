@@ -24,7 +24,7 @@ The AC CLI documentation in [docs/en/ui/cli_tools/ac/](docs/en/ui/cli_tools/ac/)
 
 * Install project dependencies with `yarn install`
 * Ensure `git` is available on your machine
-* Ensure your account has SSH access to `git@gitlab-ce.alauda.cn:alauda/ac.git`
+* Ensure your account has SSH access to `git@code.alauda.io:acp/ac.git`
 
 ### Default Update Command
 
