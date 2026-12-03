@@ -474,44 +474,53 @@ manifests. After metadata-only pruning, storage manifest links can still retain 
 
 ### Prepare the Maintenance Window
 
-`ac adm registry gc` resolves the Registry operand namespace from the installation binding, even
-when Registry mode is selected explicitly. It uses the bound Service's complete selector to find
-a ready Registry Pod. The CLI refuses GC if it cannot verify the binding or find that Pod.
+In `modern` mode, `ac adm registry gc` selects the Registry for the current cluster. Before
+cleanup, verify the current kubeconfig context and Registry mode select the intended cluster and
+backend:
 
-Use an administrator environment with `kubectl`, `ac`, `curl`, pull access to critical images,
-and enough disk space to extract them. Select and verify the access path before changing Registry
-settings:
+```bash
+ac config current-context
+ac config get-registry-mode
+```
 
-- For an external endpoint, use the verified HTTPS hostname from
-  [Exposing the Registry](./exposing_the_registry.mdx).
-- For an internal-only Registry, run from a maintenance environment with cluster network and DNS
-  access. Use `image-registry.cpaas-system.svc:5000` and the Registry service CA. You do not need to
-  expose an external Ingress for cleanup.
-
-An administrator can obtain the internal service CA from the operand namespace:
+Confirm that the context names the intended cluster and that `MODE` is `modern`. Authenticate to the
+target cluster with a session or service account that has the required maintenance and image pull
+permissions. Allow enough disk space to extract the critical images. Read the Registry namespace for
+either access path:
 
 ```bash
 REGISTRY_NAMESPACE="$(kubectl get configs.imageregistry.operator.alauda.io cluster \
   -o jsonpath='{.metadata.annotations.imageregistry\.operator\.alauda\.io/operand-namespace}')" || exit 1
 test -n "$REGISTRY_NAMESPACE" || {
-  echo "The Registry operand namespace binding is missing." >&2
+  echo "The Registry namespace could not be determined." >&2
   exit 1
 }
-kubectl -n "$REGISTRY_NAMESPACE" get configmap serviceca \
-  -o jsonpath='{.data.service-ca\.crt}' > registry-service-ca.crt
 ```
 
-Set the endpoint and CA bundle for the selected path. The bundle must validate the endpoint's
-certificate chain and hostname. The examples pass it explicitly to `curl`. On Linux,
-`SSL_CERT_FILE` supplies it to each direct `ac` invocation. On macOS or Windows, add the CA to the
-client's system trust store before login and extraction. The environment variable does not replace
-that step. See [Configure client trust](./exposing_the_registry.mdx#configure-client-trust).
+Use the verified hostname from [Exposing the Registry](./exposing_the_registry.mdx) and the CA
+bundle for its certificate. For an internal-only Registry, run from a maintenance environment with
+cluster network and DNS access, use `image-registry.${REGISTRY_NAMESPACE}.svc:5000`, and retrieve
+the service CA from the Registry namespace:
 
 ```bash
 REGISTRY_HOST='<registry-host>'
-REGISTRY_URL="https://$REGISTRY_HOST"
 REGISTRY_CA='/absolute/path/to/registry-ca.crt'
+# For the internal Service, use:
+# REGISTRY_HOST="image-registry.${REGISTRY_NAMESPACE}.svc:5000"
+# REGISTRY_CA='/absolute/path/to/registry-service-ca.crt'
+# kubectl -n "$REGISTRY_NAMESPACE" get configmap serviceca \
+#   -o jsonpath='{.data.service-ca\.crt}' > "$REGISTRY_CA"
+```
 
+The CA bundle must validate the endpoint's certificate chain and hostname. Keep certificate
+verification enabled. See [Configure client trust](./exposing_the_registry.mdx#configure-client-trust).
+
+Verify the access path in the same shell:
+
+```bash
+REGISTRY_URL="https://$REGISTRY_HOST"
+REGISTRY_AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-auth.XXXXXX")" || exit 1
+REGISTRY_AUTH_FILE="$REGISTRY_AUTH_DIR/config.json"
 HTTP_STATUS="$(curl --silent --show-error --cacert "$REGISTRY_CA" \
   --output /dev/null --write-out '%{http_code}' "${REGISTRY_URL%/}/v2/")" || exit 1
 case "$HTTP_STATUS" in
@@ -519,8 +528,6 @@ case "$HTTP_STATUS" in
   *) echo "Registry endpoint check failed: HTTP $HTTP_STATUS" >&2; exit 1 ;;
 esac
 
-REGISTRY_AUTH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/registry-auth.XXXXXX")" || exit 1
-REGISTRY_AUTH_FILE="$REGISTRY_AUTH_DIR/config.json"
 SSL_CERT_FILE="$REGISTRY_CA" ac registry login \
   --registry "$REGISTRY_HOST" --to "$REGISTRY_AUTH_FILE" || exit 1
 VERIFY_IMAGE="$REGISTRY_HOST/team-a/demo@sha256:<digest>"
@@ -529,10 +536,9 @@ VERIFY_PLATFORM=linux/amd64
 
 | Value | Description |
 | --- | --- |
-| `<registry-host>` | Verified external Registry host, or `image-registry.cpaas-system.svc:5000` from a maintenance environment that can reach it. Do not include a scheme or path. |
-| `REGISTRY_CA` | Absolute path to a PEM CA bundle that validates the selected endpoint. For the internal service, use the `registry-service-ca.crt` file obtained above. For a public certificate, you can use the workstation's system CA bundle. |
+| `REGISTRY_HOST` | Verified external Registry host (and port if needed), or `image-registry.${REGISTRY_NAMESPACE}.svc:5000` for the internal Service. Do not include a scheme or path. |
+| `REGISTRY_CA` | Absolute path to a PEM CA bundle that validates the selected endpoint. For a public external certificate, you can use the workstation's system CA bundle. |
 | `VERIFY_IMAGE` | Immutable reference to an image that must survive cleanup. Replace `team-a/demo` and the hexadecimal `<digest>` with a critical repository and digest. |
-| `VERIFY_PLATFORM` | Platform required by consumers, in `os/arch` form. |
 
 A `401` response is the expected unauthenticated challenge. It confirms reachability but does not
 establish permission. Extract the image to establish a baseline before entering maintenance:
@@ -590,8 +596,10 @@ ac adm registry gc
 Expected result:
 
 - The command previews eligible unreferenced blobs and does not delete them.
+- The output reports `Image registry mode: modern` and the selected Registry Pod.
 
-Run registry garbage collection only after reviewing the preview:
+Run registry garbage collection only after reviewing the preview. Leave read-only mode and writer
+isolation in place while running confirmed garbage collection:
 
 ```bash
 ac adm registry gc --confirm
@@ -617,9 +625,8 @@ SSL_CERT_FILE="$REGISTRY_CA" ac image extract "$VERIFY_IMAGE" \
 ```
 
 Expected result: extraction completes and writes the image filesystem to `$VERIFY_DIR`. Repeat for
-every critical image and required platform checked before cleanup. An `ac image info` inspection
-alone does not verify layer availability. Remove temporary authentication and image directories
-after verification and any investigation are complete.
+every critical image and required platform checked before cleanup. Remove temporary authentication
+and image directories after verification and any investigation are complete.
 
 ### Restore the Previous Settings
 
