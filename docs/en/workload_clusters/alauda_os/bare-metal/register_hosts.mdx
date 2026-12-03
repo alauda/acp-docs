@@ -8,6 +8,7 @@ queries:
   - machineinventory awaitingapproval approve install
   - list available bare metal hosts
   - bare metal live iso static ip nmcli
+  - machineinventory spec.network bond vlan
   - bare metal host time synchronization ntp requirement
 ---
 
@@ -112,7 +113,7 @@ ac -n cpaas-system create rolebinding <binding-name> \
   --clusterrole=baremetal-install-target-approver --user=<user>
 ```
 
-1. List the hosts, and the disks that a waiting host reports. A waiting host shows `PHASE` `AwaitingTarget`. `REASON` tells you the next step: a new host shows `AwaitingSelection`, so select its disk (step 2); after that it shows `AwaitingApproval`, so approve the install (step 3). For any other `REASON`, see [Troubleshooting](#troubleshooting).
+1. List the hosts, and the disks that a waiting host reports. A waiting host shows `PHASE` `AwaitingTarget`. `REASON` tells you the next step: a new host shows `AwaitingSelection`, so select its disk (step 2); after that it shows `AwaitingApproval`, so approve the install (step 4). For any other `REASON`, see [Troubleshooting](#troubleshooting).
 
    ```bash
    ac config use-cluster global
@@ -141,7 +142,9 @@ ac -n cpaas-system create rolebinding <binding-name> \
    - Nothing is installed yet. `REASON` changes to `AwaitingApproval`.
    - To select another disk, run the command again with `--overwrite`.
 
-3. Approve the install. This erases the selected disk.
+3. Optional: to give the installed system a network that differs from the live environment, for example a bond, set it now, as described in [Set the Network of the Installed System](#installed-network).
+
+4. Approve the install. This erases the selected disk.
 
    ```bash
    ac -n cpaas-system annotate machineinventories.elemental.cattle.io <inventory-name> \
@@ -151,6 +154,87 @@ ac -n cpaas-system create rolebinding <binding-name> \
    The phase changes to `Installing`, and the host installs Alauda OS to the selected disk and reboots. The disk cannot be changed after that.
 
 If a command is rejected, read the message, and see [Troubleshooting](#troubleshooting).
+
+## Set the Network of the Installed System (Optional) \{#installed-network}
+
+Skip this section if the installed system can keep the addresses that the host has in the live environment. Follow it only when the installed system needs another network, such as a bond, a VLAN, another address, or a NIC that it must not use. Do it before you approve the install. `<inventory-name>` is the `NAME` of the host, as in [Select the System Disk and Approve the Install](#select-system-disk).
+
+1. List the NICs of the host:
+
+   ```bash
+   ac config use-cluster global
+   ac -n cpaas-system get machineinventories.elemental.cattle.io <inventory-name> \
+     -o jsonpath='{range .spec.observedNetwork.interfaces[*]}{.name}{"\t"}{.mac}{"\t"}{.addresses}{"\n"}{end}'
+   ```
+
+2. Write `network.yaml`. Each entry under `config` is a NetworkManager connection file. Bind each NIC by its MAC address. This example bonds two NICs with a static address:
+
+   ```yaml title="network.yaml"
+   spec:
+     network:
+       configurator: nmconnections
+       config:
+         bond0: |
+           [connection]
+           id=bond0
+           type=bond
+           interface-name=bond0
+           [bond]
+           mode=active-backup
+           miimon=100
+           [ipv4]
+           method=manual
+           address1=<host-ip>/<prefix-length>,<gateway-ip>
+           dns=<dns-ip>;
+           [ipv6]
+           method=disabled
+         bond0-port1: |
+           [connection]
+           id=bond0-port1
+           type=ethernet
+           master=bond0
+           slave-type=bond
+           [ethernet]
+           mac-address=<mac-of-nic-1>
+         bond0-port2: |
+           [connection]
+           id=bond0-port2
+           type=ethernet
+           master=bond0
+           slave-type=bond
+           [ethernet]
+           mac-address=<mac-of-nic-2>
+   ```
+
+   Replace `<mac-of-nic-1>` and `<mac-of-nic-2>` with the MAC addresses that step 1 prints for the two NICs. Replace `<host-ip>/<prefix-length>`, `<gateway-ip>`, and `<dns-ip>` with the address, gateway, and DNS server of the host. Keep the `;` after the DNS server.
+
+   For other layouts, change the example:
+
+   - One NIC: a single connection with `type=ethernet`, its `mac-address`, and the `[ipv4]` and `[ipv6]` sections of `bond0`.
+   - LACP: in `[bond]`, `mode=802.3ad` and `lacp_rate=fast`.
+   - A VLAN: in `bond0`, `[ipv4] method=disabled`. Add a connection with `type=vlan`, `interface-name=bond0.<vlan-id>`, and a `[vlan]` section with `parent=bond0` and `id=<vlan-id>`, and put the `[ipv4]` section with the address there.
+   - A NIC that the installed system must not use: a connection with `type=ethernet`, its `mac-address`, `[ipv4] method=disabled`, and `[ipv6] method=disabled`.
+
+   Give exactly one connection a default gateway: the connection on the cluster network. The node IP is the address of that connection.
+
+3. Apply the file:
+
+   ```bash
+   ac -n cpaas-system patch machineinventories.elemental.cattle.io <inventory-name> \
+     --type merge --patch-file network.yaml
+   ```
+
+   Continue when the command prints `machineinventory.elemental.cattle.io/<inventory-name> patched`. If the file has an error, such as an unknown MAC address or two default gateways, the command is rejected and the message names the connection; fix the file and run the command again.
+
+   If the command prints a warning, the file is still applied. If the warning shows something that you did not intend, change the file and apply it again:
+
+   - A connection uses DHCP (`method=auto`): its address comes from the DHCP server of the site. For a fixed address, set `method=manual` and `address1`.
+   - DHCP may add another default route: add `never-default=true` to the `[ipv4]` section of the DHCP connection.
+   - A NIC that had an address has no connection: the installed system starts DHCP on it. To leave it unused, add a connection for it with `[ipv4] method=disabled`.
+
+4. Approve the install, as in step 4 of [Select the System Disk and Approve the Install](#select-system-disk).
+
+After the install, changing `spec.network` does not change the network of the host, also not when the host is reinstalled for an upgrade or for another cluster. It takes effect only when you install the host again from the ISO.
 
 ## Confirm the Registration \{#confirm-registration}
 
