@@ -5,6 +5,7 @@ category: howto
 queries:
   - add bare metal hosts
   - machineinventory awaitingtarget select disk
+  - machineinventory awaitingapproval approve install
   - list available bare metal hosts
   - bare metal live iso static ip nmcli
   - bare metal host time synchronization ntp requirement
@@ -12,7 +13,7 @@ queries:
 
 # Register Hosts
 
-A host is registered once and stays registered for its whole life. It boots the ISO of its OS and architecture, registers with the `global` cluster as a `MachineInventory`, and installs Alauda OS to the system disk that you select. The registered host is then an available host until a cluster takes it through one of the pools of that cluster; see [How It Works](./overview.mdx#how-it-works).
+A host is registered once and stays registered for its whole life. It boots the ISO of its OS and architecture, registers with the `global` cluster as a `MachineInventory`, and installs Alauda OS to the system disk that you select once you approve the install. The registered host is then an available host until a cluster takes it through one of the pools of that cluster; see [How It Works](./overview.mdx#how-it-works).
 
 Before you start, create the registration and the ISO of the host's OS and architecture as described in [Prepare Alauda OS for Hosts](./prepare_os.mdx).
 
@@ -98,39 +99,58 @@ ac -n cpaas-system get seedimages.elemental.cattle.io \
 
 The tag in `BASE` names the OS, the architecture, and the ACP version of the ISO.
 
-Each host registers as a `MachineInventory` named `<name>-<system-uuid>`, where `<name>` is the name of the registration. The host then reports its disks and waits in the live environment until you select its system disk. If the host gets no DHCP address in the live ISO, configure the network as described in [Network in the Live ISO](#live-iso-network).
+Each host registers as a `MachineInventory` named `<name>-<system-uuid>`, where `<name>` is the name of the registration. The host then reports its disks and waits in the live environment until you select its system disk and approve the install. If the host gets no DHCP address in the live ISO, configure the network as described in [Network in the Live ISO](#live-iso-network).
 
-## Select the System Disk \{#select-system-disk}
+## Select the System Disk and Approve the Install \{#select-system-disk}
 
-Every host waits until you select its system disk, even a host with only one disk. List the hosts, and the disks that a waiting host reports:
+Every host waits until you select its system disk and approve the install, even a host with only one disk. Do both while the host is still in the live environment.
 
-```bash
-ac config use-cluster global
-ac -n cpaas-system get machineinventories.elemental.cattle.io \
-  -o custom-columns='NAME:.metadata.name,PHASE:.status.install.phase,IP:.metadata.labels.elemental\.cattle\.io/registration-ip'
-ac -n cpaas-system get machineinventories.elemental.cattle.io <inventory-name> \
-  -o jsonpath='{range .status.install.candidates[*]}{.id}{"\t"}{.eligible}{"\t"}{.path}{"\t"}{.sizeBytes}{"\t"}{.reasons}{"\n"}{end}'
-```
-
-A waiting host shows `AwaitingTarget`. `IP` is the address that the host uses to reach the `global` cluster, so that you can match an inventory to a host. Each candidate line prints these values:
-
-- The disk ID.
-- Whether the disk can be selected.
-- The device path of the disk in the live environment.
-- The size of the disk in bytes.
-- The reasons why the disk cannot be selected, if any.
-
-Identify the system disk by its size and path. Select it by its ID while the host is still in the live environment:
+A platform administrator can select disks and approve installs. Any other user needs `patch` on `machineinventories` in `cpaas-system` to select a disk, and also the ClusterRole `baremetal-install-target-approver` to approve the install. A platform administrator grants that ClusterRole with this command, where `<binding-name>` is any name for the binding and `<user>` is the user name of that user:
 
 ```bash
-ac -n cpaas-system annotate machineinventories.elemental.cattle.io <inventory-name> \
-  baremetal.alauda.io/install-target-device=<disk-id>
+ac -n cpaas-system create rolebinding <binding-name> \
+  --clusterrole=baremetal-install-target-approver --user=<user>
 ```
 
-- Select a disk that shows `true`, using its ID exactly as printed.
-- The phase changes to `Installing`, and the host installs Alauda OS to that disk and reboots. The selection cannot be changed after that.
-- If the annotation is rejected because the host was not seen recently, make sure that the host is still running the ISO, and run the command again.
-- Selecting a disk needs `patch` on `machineinventories` and `update` on `machineinventories/installtarget` in `cpaas-system`.
+1. List the hosts, and the disks that a waiting host reports. A waiting host shows `PHASE` `AwaitingTarget`. `REASON` tells you the next step: a new host shows `AwaitingSelection`, so select its disk (step 2); after that it shows `AwaitingApproval`, so approve the install (step 3). For any other `REASON`, see [Troubleshooting](#troubleshooting).
+
+   ```bash
+   ac config use-cluster global
+   ac -n cpaas-system get machineinventories.elemental.cattle.io \
+     -o custom-columns='NAME:.metadata.name,PHASE:.status.install.phase,REASON:.status.conditions[?(@.type=="InstallTargetReady")].reason,IP:.metadata.labels.elemental\.cattle\.io/registration-ip'
+   ac -n cpaas-system get machineinventories.elemental.cattle.io <inventory-name> \
+     -o jsonpath='{range .status.install.candidates[*]}{.id}{"\t"}{.eligible}{"\t"}{.path}{"\t"}{.sizeBytes}{"\t"}{.reasons}{"\n"}{end}'
+   ```
+
+   `IP` is the address that the host uses to reach the `global` cluster, so that you can match an inventory to a host. Use its `NAME` as `<inventory-name>` in the commands below. Each candidate line prints these values:
+
+   - The disk ID.
+   - Whether the disk can be selected.
+   - The device path of the disk in the live environment.
+   - The size of the disk in bytes.
+   - The reasons why the disk cannot be selected, if any.
+
+2. Identify the system disk by its size and path, and select it by its ID:
+
+   ```bash
+   ac -n cpaas-system annotate machineinventories.elemental.cattle.io <inventory-name> \
+     baremetal.alauda.io/install-target-device=<disk-id>
+   ```
+
+   - Select a disk that shows `true`, using its ID exactly as printed.
+   - Nothing is installed yet. `REASON` changes to `AwaitingApproval`.
+   - To select another disk, run the command again with `--overwrite`.
+
+3. Approve the install. This erases the selected disk.
+
+   ```bash
+   ac -n cpaas-system annotate machineinventories.elemental.cattle.io <inventory-name> \
+     baremetal.alauda.io/install-approved=true
+   ```
+
+   The phase changes to `Installing`, and the host installs Alauda OS to the selected disk and reboots. The disk cannot be changed after that.
+
+If a command is rejected, read the message, and see [Troubleshooting](#troubleshooting).
 
 ## Confirm the Registration \{#confirm-registration}
 
@@ -149,15 +169,19 @@ Record the exact `MachineInventory` names for the pools. When a host does not me
 | Result | Action |
 |---|---|
 | A host does not appear as a `MachineInventory` | From the host console, check that the host booted the ISO and not an old OS on a disk; see [Disks and Boot Order](#host-disk-and-boot-preparation). Check that it has a network address in the live ISO; see [Network in the Live ISO](#live-iso-network). Check that the network flows in [Prepare the Hosts](#prepare-hosts) are open. Check that it booted an ISO built on the `global` cluster, not one built while the `global` cluster was being installed. An `arm64` host must provide SMBIOS; see [arm64 Hosts](#arm64-hosts). If all of these hold, contact technical support. |
-| A `MachineInventory` shows `status.install.phase=AwaitingTarget` | The host waits for its system disk. Select it as described in [Select the System Disk](#select-system-disk). |
-| A host stops before installing, and its `MachineInventory` lists a disk in `status.install.staleSystemDisks` with `action: Blocked` | A disk holds system partitions from an earlier installation (`COS_*` labels) that cannot be wiped safely. Read the reason in `status.install.staleSystemDisks`. Either clean that disk from the host console, or use it as the system disk if the candidate list shows it with `true`; everything on it is erased. Then select the system disk again, because the earlier selection was discarded. The host checks its disks again while it waits in the ISO. See [Disks and Boot Order](#host-disk-and-boot-preparation). |
-| A `MachineInventory` is back in `AwaitingTarget`, `status.install.message` says that the install did not complete, and the inventory has an `InstallInterrupted` event | The host restarted during the installation, for example after a power loss. Select its system disk again. |
-| A `MachineInventory` is back in `AwaitingTarget`, and `status.install.message` says that the host booted the live ISO again after the install completed | The ISO is still attached. Remove it and boot the host from disk; the installed system is kept. To install again instead, select a disk. |
-| The disk annotation is rejected | Read the message. If the host was not seen recently, make sure that it is still running the ISO, and run the command again. If the disk is not a candidate or not eligible, use an ID that the candidate list shows with `true`. A device path such as `/dev/sda`, or a `wwn:0x…` form, is rejected; the message says which form to use. If the message names the ClusterRole `baremetal-install-target-approver`, your account lacks the permissions listed in [Select the System Disk](#select-system-disk); run the command as a platform administrator. |
+| A `MachineInventory` shows `status.install.phase=AwaitingTarget` | The host waits for you. If `REASON` is `AwaitingSelection`, select its system disk; if it is `AwaitingApproval`, approve the install. See [Select the System Disk and Approve the Install](#select-system-disk). |
+| A host shows `REASON` `SelectionDiscarded` or `ApprovalDiscarded`, or asks again for its system disk or for the approval after you gave them | The host booted the live environment again. An approval counts for one boot only, and so does a disk selected by an ID that starts with `unidentified:`. Select the disk if `REASON` is `AwaitingSelection`, then approve the install again. |
+| A host waits with `REASON` `TargetNotObserved`, `TargetIneligible`, or `TargetMismatch` | The selected disk cannot be installed to now, so the approval was removed. `status.install.message` says why. List the candidates again, select a disk that shows `true` with `--overwrite`, then approve the install again. |
+| A host waits with `REASON` `IdentityConflict` | Two hosts in the live environment register with the identity of this `MachineInventory`, for example two virtual machines with the same SMBIOS UUID. Shut down one of them, or give it its own identity. Then approve the install again. |
+| A host waits with `REASON` `RegistryInputInvalid` | The host cannot get the credential to pull its OS image, so the approval was removed. `status.install.message` names the cause. Fix it, or contact technical support. Then approve the install again. |
+| A host stops before installing with `REASON` `Blocked`, and its `MachineInventory` lists a disk in `status.install.staleSystemDisks` with `action: Blocked` | A disk holds system partitions from an earlier installation (`COS_*` labels) that cannot be wiped safely. Read the reason in `status.install.staleSystemDisks`. Either clean that disk from the host console, or select it as the system disk if the candidate list shows it with `true`; everything on it is erased. Then approve the install again. The host checks its disks again while it waits in the ISO. See [Disks and Boot Order](#host-disk-and-boot-preparation). |
+| A `MachineInventory` is back in `AwaitingTarget`, `status.install.message` says that the install did not complete, and the inventory has an `InstallInterrupted` event | The host restarted during the installation, for example after a power loss. Approve the install again. If `REASON` is `AwaitingSelection`, select the disk first. |
+| A `MachineInventory` is back in `AwaitingTarget`, and `status.install.message` says that the host booted the live ISO again after the install completed | The ISO is still attached. Remove it and boot the host from disk; the installed system is kept. To install again instead, select a disk and approve the install. |
+| Selecting the disk or approving the install is rejected | Read the message. If the host was not seen recently, make sure that it is still running the ISO, and run the command again. If the disk is not a candidate or not eligible, select an ID that the candidate list shows with `true`. A device path such as `/dev/sda`, or a `wwn:0x…` form, is rejected; the message says which form to use. To approve, select a disk first. If the message names the ClusterRole `baremetal-install-target-approver`, your account cannot approve installs; see the permissions in [Select the System Disk and Approve the Install](#select-system-disk), or run the command as a platform administrator. |
 | A `MachineInventory` is not `Ready=True`, or its `PLAN` is `<none>` | Wait until the host has installed Alauda OS and rebooted, then list the hosts again. If it does not change, contact technical support. |
 | The download URL of the ISO is empty or has expired | Rebuild the ISO as described in [Rebuild the ISO](./prepare_os.mdx#rebuild-iso). If the reason of `SeedImageReady` is not `SeedImageBuildSuccess`, first check that the registry has the ISO image, as described in [Push the OS Images](./prepare_os.mdx#import-os-images). |
 | The installation of an Alauda OS KU host fails with `kubeos install requires elemental.install.system-uri` | The registration has no `install.system-uri`. Generate the registration again as described in [Prepare Alauda OS for Hosts](./prepare_os.mdx#generate), apply it, rebuild the ISO as described in [Rebuild the ISO](./prepare_os.mdx#rebuild-iso), and boot the host from the new ISO. |
-| The installation of an Alauda OS KU host fails, and `status.install.message` says that a partition is not found on the disk, for example `partition ROOT-A not found on /dev/sdh after install` | Select the system disk again with the same ID. If the installation fails again, contact technical support. |
+| The installation of an Alauda OS KU host fails, and `status.install.message` says that a partition is not found on the disk, for example `partition ROOT-A not found on /dev/sdh after install` | Approve the install again. If the installation fails again, contact technical support. |
 
 ## Next Steps
 
