@@ -108,11 +108,11 @@ On releases that expose `SET_GENEVE_TX_OFF`, set it to `false` so a daemon resta
 
 Only enable the feature when the host combination supports it and the cross-node test shows an improvement. NIC and kernel feature names vary, so use `ethtool -k` as the source of the actual state.
 
-### Match the Overlay MTU
+### Verify and Customize the Overlay MTU
 
-Overlay encapsulation consumes space in the underlay packet. Kube-OVN calculates the Pod MTU from the physical interface MTU, but custom values must account for the selected tunnel and IP version.
+By default, Kube-OVN calculates the Overlay Pod MTU from the MTU of the node interface carrying the tunnel and the selected tunnel type. Manual configuration is usually unnecessary. When the actual network path or workload requirements require an override, account for Geneve or VXLAN encapsulation and the tunnel IP version.
 
-Use the existing **Configure MTU** guide when changing the global or Subnet MTU. Recreate affected Pods after increasing the MTU so that all interfaces on the path use compatible values.
+Recreate affected Pods after increasing the global or Subnet MTU so that Pod interfaces, `ovn0`, OVS, and the node tunnel path use compatible MTUs. Validate the change with a cross-node test and check throughput, latency, and fragmentation.
 
 ### Reduce unnecessary OVN LB processing
 
@@ -144,23 +144,35 @@ Apply these measures only when the corresponding feature is unused or delegated 
 - Avoid large numbers of NetworkPolicy `ipBlock.except` entries. Prefer non-overlapping CIDRs or more precise selectors to keep the OVN database and ACL set smaller.
 - Keep NetworkPolicy logging disabled during normal operation. When troubleshooting requires logging, enable it temporarily or configure an ACL log rate limit.
 
-## Virtual machine and physical machine Overlay paths
+## Overlay Performance Paths on Nodes and Virtual Machines
 
-Kube-OVN's ordinary Pod path uses a veth pair and OVS ports. It does not create tap or vhost interfaces for ordinary Pods. A KubeVirt VM can add a guest virtio interface and a tap or vhost path depending on the selected network binding and virtualization configuration. This extra path changes CPU scheduling, queue behavior, and offload handling.
+Every Kube-OVN node uses OVS as part of the dataplane. An ordinary Pod usually traverses a veth pair, OVS ports, and the Geneve tunnel. Kube-OVN does not create tap or vhost interfaces for ordinary Pods. A KubeVirt VM can add a guest virtio interface and a tap or vhost path depending on the selected network binding and virtualization configuration.
 
-### Physical machine checks
+The node interface carrying Kubernetes traffic may be a physical NIC on a bare-metal node or a virtual NIC when Kubernetes runs inside a virtualized node. This guide does not assume a particular virtualization platform. Establish separate baselines for the node path and the Guest VM path.
 
-- Check the physical NIC's queue counts, RSS settings, ring sizes, interrupt affinity, and checksum, TSO, GSO, GRO, and Geneve offload features.
-- Keep OVS, NIC interrupts, and the NIC's NUMA node on a suitable CPU set.
-- Use SR-IOV or supported hardware offload when the workload requires a shorter datapath and the NIC, kernel, and Kube-OVN release support it.
-- Test the physical NIC and `genev_sys_6081` separately. A setting on one interface does not prove the setting on the other interface.
+### Node and OVS checks
 
-### Virtual machine checks
+- Check the node NIC queue counts, RSS settings, ring sizes, interrupt affinity, and checksum, TSO, GSO, GRO, and Geneve offload features.
+- Check OVS, `genev_sys_6081`, and the node NIC as separate interfaces. A setting on one interface does not prove the setting on another interface.
+- Keep OVS, NIC interrupts, and the NIC's NUMA node on a suitable CPU set. On a virtualized node, also check the hypervisor or cloud network configuration for the node vNIC.
+- Use OVS hardware offload or SR-IOV when the node NIC, kernel, virtualization platform, and Kube-OVN release support it.
+
+### Guest VM checks
 
 - Check the guest interface with `ethtool -l <vm-interface>` and `ethtool -k <vm-interface>`.
 - Enable virtio multiqueue when the VM workload has enough vCPUs and parallel traffic. Match the queue count to the vCPU and traffic concurrency instead of selecting the maximum value blindly.
-- Keep the guest interface, the virtualization path, the host physical NIC, and `genev_sys_6081` consistent for checksum, TSO, GSO, and GRO offload.
-- Reserve or pin vCPUs, the QEMU emulator, and vhost threads when the platform exposes those controls. Keep them close to the NIC's NUMA node and avoid excessive CPU overcommit.
+- Keep the guest interface, the virtualization path, the node NIC, and `genev_sys_6081` consistent for checksum, TSO, GSO, and GRO offload.
+- Reserve or pin vCPUs, the QEMU emulator, and vhost threads when the platform exposes those controls. Keep them close to the node NIC's NUMA node and avoid excessive CPU overcommit.
 - Consider vhost-user, DPDK, or SR-IOV only when the virtualization platform and NIC support the required mode. Validate the result against the ordinary virtio path.
 
-Run the same cross-node test from the VM and from a Pod, using comparable packet sizes and node placement. Compare throughput, latency, packet loss, and CPU consumption for the guest, the VM host, and the physical NIC.
+Use the following commands to collect the relevant node settings:
+
+```bash
+ethtool -l <physical-interface>
+ethtool -g <physical-interface>
+ethtool -k <physical-interface>
+ethtool -k genev_sys_6081
+ip -details link show genev_sys_6081
+```
+
+Run the VM commands inside the virtual machine as well. After enabling multiqueue or offload, rerun cross-node tests and compare throughput, latency, and CPU consumption for the Guest VM, the node, and the node NIC against the baseline.
