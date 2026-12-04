@@ -1,0 +1,178 @@
+---
+weight: 22
+description: 'Tune Kube-OVN networking for latency, throughput, and CPU efficiency in Overlay and Underlay deployments.'
+---
+
+# Kube-OVN Performance Tuning
+
+Kube-OVN's default settings provide a broad feature set. Performance depends on the network mode, host hardware, kernel, NIC features, workload packet sizes, and whether the workload runs in a Pod or a virtual machine. Establish a baseline before changing settings, then compare the same traffic test after each change.
+
+This guide covers performance measures that can be applied through host settings, Kube-OVN configuration, or workload placement. Use the measures that match the selected network mode and validate them on the actual hardware.
+
+## Select the optimization path
+
+| Area | Overlay | Underlay |
+| --- | --- | --- |
+| Common host tuning | CPU performance mode, NIC queues and rings, tuned profiles, RSS, and interrupt affinity | The same host tuning applies |
+| Packet path | Check Geneve MTU and TX checksum offload on every node | Use the physical network MTU and validate switch and NIC capacity |
+| Service forwarding | If Service forwarding is not required, disable the OVN LB and use the cluster's supported Service implementation | Do not disable the OVN LB when Underlay Services depend on it. The kube-proxy path cannot control Underlay container traffic in this mode |
+| Node hardware | Check the physical NIC's Geneve and checksum offload support | Use a dedicated physical NIC for the Underlay network and keep management traffic on another NIC |
+| VM workloads | Check the guest virtio interface and the host path separately | Prefer the physical network path when the VM requires direct physical-network access |
+
+## Establish a baseline
+
+Run a cross-node test with the same packet sizes before and after each change. Test both small packets and large packets because offload and queue behavior can differ by packet size.
+
+For example, use `qperf` between two Pods on different nodes:
+
+```bash
+qperf -t 60 <peer-ip> -ub -oo msg_size:1:16K:*4 -vu tcp_lat tcp_bw udp_lat udp_bw
+```
+
+Record latency, throughput, packet loss, CPU utilization, NIC queue settings, offload features, and the selected Kube-OVN network mode. Keep the test Pods and node placement stable while comparing results.
+
+## Host CPU and NIC tuning
+
+### Use the CPU performance governor
+
+Power-saving governors can increase latency and make throughput unstable under load. Use the performance governor on nodes that carry latency-sensitive or high-throughput traffic:
+
+```bash
+cpupower frequency-set -g performance
+cpupower frequency-info
+```
+
+Confirm that the selected governor is compatible with the host power and capacity policy.
+
+### Size NIC queues and rings
+
+A queue or ring that is too small can cause drops during traffic bursts. Inspect the available queue counts and ring limits before changing them:
+
+```bash
+ethtool -l <physical-interface>
+ethtool -g <physical-interface>
+```
+
+Adjust the combined queue count and RX/TX rings to match the NIC capability, CPU capacity, and traffic concurrency. Validate the result with the same cross-node test:
+
+```bash
+ethtool -L <physical-interface> combined <queue-count>
+ethtool -G <physical-interface> rx <rx-ring-size> tx <tx-ring-size>
+```
+
+Do not set queue counts or ring sizes beyond the values reported by the NIC. A larger value does not always improve performance when the node has insufficient CPU capacity.
+
+### Use a tuned network profile
+
+Use the profile that matches the workload:
+
+```bash
+tuned-adm profile network-latency
+tuned-adm profile network-throughput
+```
+
+Apply one profile at a time and compare the result with the baseline.
+
+### Keep interrupts close to the NIC
+
+Inspect NIC interrupts and their current CPU distribution:
+
+```bash
+grep -i '<physical-interface>' /proc/interrupts
+systemctl status irqbalance
+```
+
+For a dedicated high-throughput node, bind NIC interrupts to CPUs close to the NIC's NUMA node and avoid unnecessary migration between CPU sockets. If `irqbalance` is disabled, manage the affinity persistently through the host operating system and recheck it after a reboot.
+
+## Overlay-specific tuning
+
+### Check the Geneve interface
+
+Some Kube-OVN releases disable TX checksum offload on `genev_sys_6081` when the node daemon starts. This setting can significantly reduce Overlay cross-node throughput, especially for large TCP packets.
+
+Check the Geneve interface and the physical interface carrying the tunnel on every Overlay node:
+
+```bash
+ethtool -k genev_sys_6081 | grep -E 'tx-checksumming|tx-checksum|tso|gso|gro'
+ethtool -k <tunnel-interface> | grep -E 'tx-checksumming|tx-checksum|tso|gso|gro'
+```
+
+If the NIC, kernel, and OVS combination supports Geneve TX checksum offload, restore it and verify the result:
+
+```bash
+ethtool -K genev_sys_6081 tx on
+ethtool -k genev_sys_6081 | grep -E 'tx-checksumming|tx-checksum'
+```
+
+On releases that expose `SET_GENEVE_TX_OFF`, set it to `false` so a daemon restart does not disable the feature again. The setting can be supplied through the installation configuration or the corresponding Helm chart value. Changing the setting does not restore an interface that was already changed. Run the `ethtool` command again after the daemon or node restarts.
+
+Only enable the feature when the host combination supports it and the cross-node test shows an improvement. NIC and kernel feature names vary, so use `ethtool -k` as the source of the actual state.
+
+### Verify and Customize the Overlay MTU
+
+By default, Kube-OVN calculates the Overlay Pod MTU from the MTU of the node interface carrying the tunnel and the selected tunnel type. Manual configuration is usually unnecessary. When the actual network path or workload requirements require an override, account for Geneve or VXLAN encapsulation and the tunnel IP version.
+
+Recreate affected Pods after increasing the global or Subnet MTU so that Pod interfaces, `ovn0`, OVS, and the node tunnel path use compatible MTUs. Validate the change with a cross-node test and check throughput, latency, and fragmentation.
+
+### Reduce unnecessary OVN LB processing
+
+OVN LB adds dataplane processing for Service forwarding. If a cluster or Subnet does not need OVN Service forwarding, disable the feature in the supported Kube-OVN configuration and use the cluster's supported Service implementation.
+
+Do not apply this optimization to an Underlay Service path unless the Service requirement and forwarding path have been verified. Underlay traffic cannot rely on the kube-proxy path in the same way as Overlay traffic.
+
+## Underlay-specific tuning
+
+Underlay sends workload traffic through a physical NIC and relies on the physical network for L2/L3 forwarding. Use a dedicated NIC for the Underlay network, keep management traffic on another NIC, and validate the switch VLAN, gateway, and security configuration before benchmarking.
+
+Check the physical path on every node:
+
+```bash
+ethtool -l <underlay-interface>
+ethtool -g <underlay-interface>
+ethtool -k <underlay-interface>
+ip -details link show <underlay-interface>
+```
+
+Use a NIC speed and switch configuration that match the expected traffic. The **Preparing Kube-OVN Underlay Physical Network** guide describes the dual-NIC and switch requirements.
+
+## Network policy and control-plane overhead
+
+Apply these measures only when the corresponding feature is unused or delegated to another component:
+
+- Disable EIP/SNAT processing when the cluster does not use EIP or SNAT. This reduces controller checks during network creation and updates.
+- If Cilium provides NetworkPolicy, disable the duplicate Kube-OVN NetworkPolicy processing after validating the Cilium chain.
+- Avoid large numbers of NetworkPolicy `ipBlock.except` entries. Prefer non-overlapping CIDRs or more precise selectors to keep the OVN database and ACL set smaller.
+- Keep NetworkPolicy logging disabled during normal operation. When troubleshooting requires logging, enable it temporarily or configure an ACL log rate limit.
+
+## Overlay Performance Paths on Nodes and Virtual Machines
+
+Every Kube-OVN node uses OVS as part of the dataplane. An ordinary Pod usually traverses a veth pair, OVS ports, and the Geneve tunnel. Kube-OVN does not create tap or vhost interfaces for ordinary Pods. A KubeVirt VM can add a guest virtio interface and a tap or vhost path depending on the selected network binding and virtualization configuration.
+
+The node interface carrying Kubernetes traffic may be a physical NIC on a bare-metal node or a virtual NIC when Kubernetes runs inside a virtualized node. This guide does not assume a particular virtualization platform. Establish separate baselines for the node path and the Guest VM path.
+
+### Node and OVS checks
+
+- Check the node NIC queue counts, RSS settings, ring sizes, interrupt affinity, and checksum, TSO, GSO, GRO, and Geneve offload features.
+- Check OVS, `genev_sys_6081`, and the node NIC as separate interfaces. A setting on one interface does not prove the setting on another interface.
+- Keep OVS, NIC interrupts, and the NIC's NUMA node on a suitable CPU set. On a virtualized node, also check the hypervisor or cloud network configuration for the node vNIC.
+- Use OVS hardware offload or SR-IOV when the node NIC, kernel, virtualization platform, and Kube-OVN release support it.
+
+### Guest VM checks
+
+- Check the guest interface with `ethtool -l <vm-interface>` and `ethtool -k <vm-interface>`.
+- Enable virtio multiqueue when the VM workload has enough vCPUs and parallel traffic. Match the queue count to the vCPU and traffic concurrency instead of selecting the maximum value blindly.
+- Keep the guest interface, the virtualization path, the node NIC, and `genev_sys_6081` consistent for checksum, TSO, GSO, and GRO offload.
+- Reserve or pin vCPUs, the QEMU emulator, and vhost threads when the platform exposes those controls. Keep them close to the node NIC's NUMA node and avoid excessive CPU overcommit.
+- Consider vhost-user, DPDK, or SR-IOV only when the virtualization platform and NIC support the required mode. Validate the result against the ordinary virtio path.
+
+Use the following commands to collect the relevant node settings:
+
+```bash
+ethtool -l <physical-interface>
+ethtool -g <physical-interface>
+ethtool -k <physical-interface>
+ethtool -k genev_sys_6081
+ip -details link show genev_sys_6081
+```
+
+Run the VM commands inside the virtual machine as well. After enabling multiqueue or offload, rerun cross-node tests and compare throughput, latency, and CPU consumption for the Guest VM, the node, and the node NIC against the baseline.
