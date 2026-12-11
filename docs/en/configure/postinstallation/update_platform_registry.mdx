@@ -1,23 +1,26 @@
 ---
 weight: 55
-title: Update the Platform Image Registry
+title: Configure and Update Platform Image Registry Endpoints
 queries:
-  - change the platform mirror registry endpoint
+  - add a fallback registry for platform component images
+  - replace or reorder platform registry endpoints
   - update the platform registry username and password
   - change a workload cluster Registry CR
 ---
 
-# Update the Platform Image Registry
+# Configure and Update Platform Image Registry Endpoints
 
-Use this procedure to change the image registry address or account of a cluster whose `cpaas-system/cpaas-registry` Registry resource uses `mirror` mode. It applies to the `global` cluster and platform-created workload clusters. Imported and registered clusters are outside this procedure.
+Use this procedure on an existing `global` or platform-created workload cluster whose `cpaas-system/cpaas-registry` Registry uses `mirror` mode. You can add a fallback registry, replace or reorder addresses, or rotate the pull account. Imported and registered clusters are outside this procedure.
+
+Platform component images keep their logical source, `cpaas-registry.cpaas-system`. The Registry's `spec.endpoints` lists 1 to 16 distinct real registry addresses in pull order. For example, with endpoints A and B, containerd tries A first and can pull from B if A is unreachable. The last endpoint is the final server.
 
 Run the commands with the kubeconfig of the cluster you want to change. Each cluster has its own Registry resource. Repeat the procedure for each existing cluster that needs the change.
 
 ## Before You Start
 
 - Prepare `kubectl` and `jq`, and permission to read and update the Registry resource and create Secrets in `cpaas-system`.
-- Populate the new registry with the platform, plugin, and OS images and charts required by the cluster. See [Prepare an External Platform Image Registry](../../install/prepare/external-platform-image-registry.mdx).
-- Confirm that the registry is reachable from the cluster nodes and that its HTTPS connection works with their existing configuration.
+- Populate **each** endpoint with the same platform, plugin, and OS images and charts required by the cluster. Keep repository paths, tags, and digests consistent as you publish updates. Adding an endpoint does not copy content between registries. See [Prepare an External Platform Image Registry](../../install/prepare/external-platform-image-registry.mdx).
+- Confirm that every endpoint is reachable from the cluster nodes and works with the same CA trust and TLS settings.
 - Keep the old registry and account available until verification is complete. Schedule the change in a maintenance window: applying node registry configuration can restart containerd.
 
 ## Check and Back Up the Current Configuration
@@ -44,22 +47,56 @@ jq '{spec: {endpoints: .spec.endpoints, credentialsSecretRef: .spec.credentialsS
 
 Keep the currently referenced Secret unchanged so you can restore its reference if needed.
 
-## Prepare the Username and Password
+## Choose the Endpoint List
 
-Create `registry-auth.json` with an editor. Replace the example address, username, and password with the intended values. Writing credentials in a file keeps them out of shell history and command arguments.
+Choose one of the following changes. Write the **complete desired list** to `registry-patch.yaml` in `host[:port]` form. Applying the patch replaces the entire list. Use the same new Secret name here and in the next step.
+
+### Add a Fallback Registry
+
+If the cluster currently pulls from `registry-a.example.com:5000`, keep it first and append the fallback:
+
+```yaml title="registry-patch.yaml"
+spec:
+  endpoints:
+    - registry-a.example.com:5000
+    - registry-b.example.com:5000
+  credentialsSecretRef:
+    name: platform-registry-credentials-v2
+```
+
+### Replace, Remove, or Reorder Endpoints
+
+To replace A with C while keeping B as the fallback, use the following list:
+
+```yaml title="registry-patch.yaml"
+spec:
+  endpoints:
+    - registry-c.example.com:5000
+    - registry-b.example.com:5000
+  credentialsSecretRef:
+    name: platform-registry-credentials-v2
+```
+
+To remove an endpoint, omit it and keep at least one address. To prefer B over C, list B first. To rotate only the account, copy the current endpoint list in its original order.
+
+## Prepare the Pull Credentials
+
+Create `registry-auth.json` with an editor. For authenticated registries, add one entry for every address in your chosen patch and use the same pull username and password for each. This example matches the A and B list. If you chose C and B, replace A with C here as well. For anonymous access to all endpoints, use `{"auths": {}}`.
 
 ```json title="registry-auth.json"
 {
   "auths": {
-    "registry.example.com:5000": {
+    "registry-a.example.com:5000": {
+      "username": "<username>",
+      "password": "<password>"
+    },
+    "registry-b.example.com:5000": {
       "username": "<username>",
       "password": "<password>"
     }
   }
 }
 ```
-
-The address must match an entry in the Registry's new `spec.endpoints` list, in `host[:port]` form. For multiple endpoints, add an entry for every endpoint and use the same username and password for all of them. For an anonymous registry, use `{"auths": {}}`.
 
 Create a new Secret in the target cluster. Choose an unused name for each change, and use that same name in the next step:
 
@@ -77,18 +114,6 @@ rm -f registry-auth.json
 ```
 
 ## Update the Registry Resource
-
-Create the following patch file. Set `endpoints` to the complete list of intended registry addresses and `name` to the Secret created above. To change only the username or password, keep the current endpoint list.
-
-```yaml title="registry-patch.yaml"
-spec:
-  endpoints:
-    - registry.example.com:5000
-  credentialsSecretRef:
-    name: platform-registry-credentials-v2
-```
-
-Use addresses in `host[:port]` form. The list replaces all existing endpoints. The logical image source remains `cpaas-registry.cpaas-system`.
 
 Apply the address and credential reference together:
 
@@ -128,7 +153,7 @@ Verify an actual pull with a test Pod in `cpaas-system`. Confirm that the platfo
 kubectl -n cpaas-system get secret global-registry-auth
 ```
 
-Create `registry-pull-check.yaml`. Choose a platform image and tag present in the new registry, and replace the node name.
+Create `registry-pull-check.yaml`. Choose a platform image and tag present at every configured endpoint, and replace the node name.
 
 ```yaml title="registry-pull-check.yaml"
 apiVersion: v1
@@ -159,6 +184,15 @@ kubectl delete -f registry-pull-check.yaml
 ```
 
 Confirm that required platform Pods are running and required `ModuleInfo` and `AppRelease` resources are healthy. A `Ready` Registry alone does not verify that the new registry contains every required image or chart.
+
+### Verify Fallback to the Second Endpoint
+
+In a test environment, use a node where you can temporarily make the first endpoint unreachable. For a two-endpoint list:
+
+1. Confirm the image pulls with both endpoints reachable, then delete the test Pod as shown above.
+2. Make only the first endpoint unreachable from the test node. Keep the second endpoint reachable.
+3. Recreate the test Pod on that node with `imagePullPolicy: Always`. Check its Events for a successful pull and the second registry's access log for a matching manifest request at the test time. Cached layers can be reused.
+4. Restore access to the first endpoint and delete the test Pod, including if the check failed.
 
 ## Roll Back
 

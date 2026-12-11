@@ -18,6 +18,138 @@ Please contact the platform administrator to enable the `cluster-network-policy`
 
 - Only one Baseline Admin Network Policy can exist in the cluster.
 
+## Use domain names in an Admin Network Policy \{#use-domain-names-in-an-admin-network-policy}
+
+Use a `domainNames` egress rule with a lower-priority deny rule to restrict outbound traffic. An `Allow` rule alone does not block traffic that does not match it.
+
+Before using this example, enable the CoreDNS DNSNameResolver integration and the Kube-OVN DNSNameResolver capability. Kube-OVN creates a `DNSNameResolver` for the domain in the policy. CoreDNS records the resolved IP addresses in that resource's status, and Kube-OVN uses those addresses to match traffic. You do not need to create the resolver manually.
+
+Set up the example in a test cluster:
+
+- In the `dnr-anp-infra` namespace, run two HTTP backend Pods: `backend-8080` listens on TCP `8080`, and `backend-8081` listens on TCP `8081`. Use a headless Service named `dnr-backend` whose endpoints include both Pod IPs. Its DNS name must resolve to both IPs.
+- In the `dnr-anp-client` namespace, run a Pod named `dnr-client` that uses cluster DNS and has `curl` installed. Label the namespace `anp-subject: "true"` so both policies select the client.
+
+Get both backend IPs and verify that both HTTP endpoints are reachable from the client before applying the policies:
+
+```bash
+backend_8080_ip=$(kubectl -n dnr-anp-infra get pod backend-8080 -o jsonpath='{.status.podIP}')
+backend_8081_ip=$(kubectl -n dnr-anp-infra get pod backend-8081 -o jsonpath='{.status.podIP}')
+kubectl -n dnr-anp-client exec dnr-client -- \
+  curl -fsS --max-time 3 -o /dev/null -w '%{http_code}\n' "http://${backend_8080_ip}:8080/"
+kubectl -n dnr-anp-client exec dnr-client -- \
+  curl -fsS --max-time 3 -o /dev/null -w '%{http_code}\n' "http://${backend_8081_ip}:8081/"
+```
+
+Save both policies as `dnr-anp.yaml`. The priority `10` policy allows DNS and TCP `8080` to the IPs for the Service domain. The priority `20` policy explicitly allows DNS before denying all other egress not allowed by the higher-priority policy. The DNS rules select CoreDNS Pods labeled `k8s-app: kube-dns` in `kube-system`; if your CoreDNS Pods use different labels, use those labels in both rules.
+
+```yaml
+apiVersion: policy.networking.k8s.io/v1alpha1
+kind: AdminNetworkPolicy
+metadata:
+  name: dnr-anp-allow
+spec:
+  priority: 10
+  subject:
+    namespaces:
+      matchLabels:
+        anp-subject: "true"
+  egress:
+    - name: allow-dns
+      action: Allow
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+      ports:
+        - portNumber:
+            protocol: UDP
+            port: 53
+        - portNumber:
+            protocol: TCP
+            port: 53
+        - portNumber:
+            protocol: UDP
+            port: 1053
+        - portNumber:
+            protocol: TCP
+            port: 1053
+    - name: allow-domain
+      action: Allow
+      to:
+        - domainNames:
+            - dnr-backend.dnr-anp-infra.svc.cluster.local.
+      ports:
+        - portNumber:
+            protocol: TCP
+            port: 8080
+---
+apiVersion: policy.networking.k8s.io/v1alpha1
+kind: AdminNetworkPolicy
+metadata:
+  name: dnr-anp-deny
+spec:
+  priority: 20
+  subject:
+    namespaces:
+      matchLabels:
+        anp-subject: "true"
+  egress:
+    - name: allow-dns
+      action: Allow
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+      ports:
+        - portNumber:
+            protocol: UDP
+            port: 53
+        - portNumber:
+            protocol: TCP
+            port: 53
+        - portNumber:
+            protocol: UDP
+            port: 1053
+        - portNumber:
+            protocol: TCP
+            port: 1053
+    - name: deny-other
+      action: Deny
+      to:
+        - networks:
+            - 0.0.0.0/0
+            - ::/0
+```
+
+Apply both policies. Before testing traffic, confirm that the resolver for `dnr-backend.dnr-anp-infra.svc.cluster.local.` lists both backend IPs:
+
+```bash
+kubectl apply -f dnr-anp.yaml
+kubectl get dnsnameresolvers \
+  -o 'custom-columns=NAME:.metadata.name,DOMAIN:.spec.name,ADDRESSES:.status.resolvedNames[*].resolvedAddresses[*].ip'
+```
+
+Repeat the two requests by IP. This checks policy enforcement independently of DNS lookup from the client:
+
+```bash
+kubectl -n dnr-anp-client exec dnr-client -- \
+  curl -fsS --max-time 3 -o /dev/null -w '%{http_code}\n' "http://${backend_8080_ip}:8080/"
+kubectl -n dnr-anp-client exec dnr-client -- \
+  curl -fsS --max-time 3 -o /dev/null -w '%{http_code}\n' "http://${backend_8081_ip}:8081/"
+```
+
+The request to port `8080` should still return HTTP `200`. The connection to port `8081` should fail without an HTTP response, even though its backend IP is also listed in the resolver status.
+
+When you finish, remove both policies with `kubectl delete -f dnr-anp.yaml`.
+
 AdminNetworkPolicy
 
 ```yaml
