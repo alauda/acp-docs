@@ -14,11 +14,11 @@ Use this procedure on an existing `global` or platform-created workload cluster 
 
 Platform component images keep their logical source, `cpaas-registry.cpaas-system`. The Registry's `spec.endpoints` lists 1 to 16 distinct real registry addresses in pull order. For example, with endpoints A and B, containerd tries A first and can pull from B if A is unreachable. The last endpoint is the final server.
 
-Run the commands with the kubeconfig of the cluster you want to change. Each cluster has its own Registry resource. Repeat the procedure for each existing cluster that needs the change.
+Select the target cluster with `ac config use-cluster <cluster-name>` before you begin. Each cluster has its own Registry resource. Repeat the procedure for each existing cluster that needs the change.
 
 ## Before You Start
 
-- Prepare `kubectl` and `jq`, and permission to read and update the Registry resource and create Secrets in `cpaas-system`.
+- Prepare the ACP CLI `ac` and `jq`, and permission to read and update the Registry resource and create Secrets in `cpaas-system`.
 - Populate **each** endpoint with the same platform, plugin, and OS images and charts required by the cluster. Keep repository paths, tags, and digests consistent as you publish updates. Adding an endpoint does not copy content between registries. See [Prepare an External Platform Image Registry](../../install/prepare/external-platform-image-registry.mdx).
 - Confirm that every endpoint is reachable from the cluster nodes and works with the same CA trust and TLS settings.
 - Keep the old registry and account available until verification is complete. Schedule the change in a maintenance window: applying node registry configuration can restart containerd.
@@ -28,8 +28,8 @@ Run the commands with the kubeconfig of the cluster you want to change. Each clu
 Confirm the target context and registry mode:
 
 ```bash
-kubectl config current-context
-kubectl -n cpaas-system get registries.platform.alauda.io cpaas-registry \
+ac config current-context
+ac -n cpaas-system get registries.platform.alauda.io cpaas-registry \
   -o jsonpath='{.spec.mode}{"\n"}{.spec.endpoints}{"\n"}{.spec.credentialsSecretRef.name}{"\n"}'
 ```
 
@@ -39,7 +39,7 @@ Save the current specification for rollback. Run the remaining commands in the s
 
 ```bash
 umask 077
-kubectl -n cpaas-system get registries.platform.alauda.io cpaas-registry \
+ac -n cpaas-system get registries.platform.alauda.io cpaas-registry \
   -o json > registry-before.json
 jq '{spec: {endpoints: .spec.endpoints, credentialsSecretRef: .spec.credentialsSecretRef}}' \
   registry-before.json > registry-rollback.json
@@ -102,7 +102,7 @@ Create a new Secret in the target cluster. Choose an unused name for each change
 
 ```bash
 chmod 600 registry-auth.json
-kubectl -n cpaas-system create secret generic platform-registry-credentials-v2 \
+ac -n cpaas-system create secret generic platform-registry-credentials-v2 \
   --type=kubernetes.io/dockerconfigjson \
   --from-file=.dockerconfigjson=registry-auth.json
 ```
@@ -118,7 +118,7 @@ rm -f registry-auth.json
 Apply the address and credential reference together:
 
 ```bash
-kubectl -n cpaas-system patch registries.platform.alauda.io cpaas-registry \
+ac -n cpaas-system patch registries.platform.alauda.io cpaas-registry \
   --type=merge --patch-file=registry-patch.yaml
 ```
 
@@ -129,7 +129,7 @@ For a cluster already using mirror mode, this Registry resource is the configura
 Watch the Registry status:
 
 ```bash
-kubectl -n cpaas-system get registries.platform.alauda.io cpaas-registry \
+ac -n cpaas-system get registries.platform.alauda.io cpaas-registry \
   -o yaml --watch
 ```
 
@@ -144,16 +144,16 @@ If the phase is `Degraded`, read `status.errorSummary` and correct the address, 
 Check Pods for image pull failures:
 
 ```bash
-kubectl get pods -A | awk '$4 ~ /ImagePullBackOff|ErrImagePull/'
+ac get pods -A | awk '$4 ~ /ImagePullBackOff|ErrImagePull/'
 ```
 
-Verify an actual pull with a test Pod in `cpaas-system`. Confirm that the platform pull Secret has been published:
+Confirm that required platform Pods are running and required `ModuleInfo` and `AppRelease` resources are healthy. A `Ready` Registry confirms configuration convergence to the nodes, but does not verify that every required image or chart exists at every endpoint or that endpoint fallback occurs.
 
-```bash
-kubectl -n cpaas-system get secret global-registry-auth
-```
+### Verify Fallback to the Second Endpoint \{#verify-fallback-to-the-second-endpoint\}
 
-Create `registry-pull-check.yaml`. Choose a platform image and tag present at every configured endpoint, and replace the node name.
+Registry status confirms configuration convergence but does not prove endpoint failover. Run this optional test only when you need to verify fallback behavior. Use a test environment and a node where you can temporarily make the first endpoint unreachable. Choose a platform image and tag present at every configured endpoint.
+
+Create `registry-pull-check.yaml`:
 
 ```yaml title="registry-pull-check.yaml"
 apiVersion: v1
@@ -172,34 +172,32 @@ spec:
       imagePullPolicy: Always
 ```
 
-```bash
-kubectl create -f registry-pull-check.yaml
-kubectl -n cpaas-system describe pod registry-pull-check
-```
+For a two-endpoint list:
 
-Confirm that Events report a successful image pull. The test checks image access; the image might exit because the Pod does not supply its normal application configuration. Delete the test Pod, and repeat on the other nodes:
+1. Confirm that `global-registry-auth` exists and create the test Pod with both endpoints reachable:
 
-```bash
-kubectl delete -f registry-pull-check.yaml
-```
+   ```bash
+   ac -n cpaas-system get secret global-registry-auth
+   ac create -f registry-pull-check.yaml
+   ac -n cpaas-system describe pod registry-pull-check
+   ```
 
-Confirm that required platform Pods are running and required `ModuleInfo` and `AppRelease` resources are healthy. A `Ready` Registry alone does not verify that the new registry contains every required image or chart.
+2. Confirm that the Pod Events report a successful image pull, then delete the test Pod:
 
-### Verify Fallback to the Second Endpoint \{#verify-fallback-to-the-second-endpoint}
+   ```bash
+   ac delete -f registry-pull-check.yaml
+   ```
 
-In a test environment, use a node where you can temporarily make the first endpoint unreachable. For a two-endpoint list:
-
-1. Confirm the image pulls with both endpoints reachable, then delete the test Pod as shown above.
-2. Make only the first endpoint unreachable from the test node. Keep the second endpoint reachable.
-3. Recreate the test Pod on that node with `imagePullPolicy: Always`. Check its Events for a successful pull and the second registry's access log for a matching manifest request at the test time. Cached layers can be reused.
-4. Restore access to the first endpoint and delete the test Pod, including if the check failed.
+3. Make only the first endpoint unreachable from the test node. Keep the second endpoint reachable.
+4. Recreate the test Pod on that node with `imagePullPolicy: Always`. Check its Events for a successful pull and the second registry's access log for a matching manifest request at the test time. Cached layers can be reused.
+5. Restore access to the first endpoint and delete the test Pod, including if the check failed.
 
 ## Roll Back
 
 If verification fails, restore the previous endpoints and credential reference:
 
 ```bash
-kubectl -n cpaas-system patch registries.platform.alauda.io cpaas-registry \
+ac -n cpaas-system patch registries.platform.alauda.io cpaas-registry \
   --type=merge --patch-file=registry-rollback.json
 ```
 
