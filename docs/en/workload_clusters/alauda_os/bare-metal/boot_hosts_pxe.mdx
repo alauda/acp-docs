@@ -1,0 +1,244 @@
+---
+weight: 38
+title: Boot Hosts over PXE
+category: howto
+queries:
+  - bare metal pxe boot
+  - bare metal ipxe install alauda os
+  - pxe server files linux initrd rootfs.squashfs
+  - registration configuration livecd-cloud-config pxe
+---
+
+# Boot Hosts over PXE
+
+A host can boot the live environment over the network instead of from the ISO. Only the boot step differs:
+
+| | ISO boot | PXE boot |
+|---|---|---|
+| Where the live environment comes from | The ISO built on the `global` cluster, on a USB drive or the virtual CD of the BMC | Your PXE server, over the network |
+| Where the registration configuration comes from | Written into the ISO when it is built | Served by your HTTP server at boot |
+| After the host is in the live environment | Register, select the system disk, approve the install | The same as ISO boot |
+
+You provide and configure the PXE server: DHCP, TFTP or HTTP, and the boot loader. This page describes the files to put on it and the kernel parameters to boot with. An example server configuration is in [Example PXE Server Configuration](#example-pxe-server).
+
+## Prerequisites \{#prerequisites}
+
+- The registration of each OS and architecture of the hosts exists, as described in [Prepare Alauda OS for Hosts](./prepare_os.mdx). PXE boot uses the same registration as ISO boot.
+- The hosts are prepared as described in [Prepare the Hosts](./register_hosts.mdx#prepare-hosts). Instead of booting the virtual CD or ISO first, enable network boot on the NIC that boots the host, and put it before the disks in the boot order.
+- An HTTP server that the installation network can reach.
+- The hosts boot in UEFI mode and have at least 8 GB of memory, because the live environment runs from memory.
+
+## Extract the Boot Files \{#extract-boot-files}
+
+The boot files come from the OS archive, `alaudaos-<version>.<os>.<timestamp>-0.<x86_64|aarch64>.tar`, and its `.checksum` file; see [Downloading Alauda OS](../../../overview/alauda_os_support_matrix.mdx#downloading-alauda-os). Extract them once for each OS and architecture.
+
+| OS | `<os>` | Architectures |
+|---|---|---|
+| Alauda OS M55 | `m55` | amd64 |
+| Alauda OS KU | `ku` | amd64, arm64 |
+| Alauda OS KO | `ko` | amd64, arm64 |
+
+In file names and directories, amd64 is `x86_64`, and arm64 is `aarch64` in the name of the OS archive.
+
+Run as root on any Linux host that has `tar` and `jq`, and at least twice the archive size of free temporary space:
+
+```bash
+F=alaudaos-<version>.<os>.<timestamp>-0.<arch>.tar   # for example alaudaos-45.ku.202612101115-0.x86_64.tar
+OUT=<output-dir>                                       # for example /srv/pxe/ku/x86_64
+
+sha256sum -c $F.checksum
+
+W=$(mktemp -d); mkdir $W/oci $W/iso
+tar xf $F -C $W/oci
+REF=$(jq -r '.manifests[].annotations["org.opencontainers.image.ref.name"]' $W/oci/index.json | grep -- '-iso:')
+MAN=$(jq -r --arg r "$REF" '.manifests[]|select(.annotations["org.opencontainers.image.ref.name"]==$r).digest' $W/oci/index.json | cut -d: -f2)
+for L in $(jq -r '.layers[].digest' $W/oci/blobs/sha256/$MAN | cut -d: -f2); do
+  tar xzf $W/oci/blobs/sha256/$L -C $W/iso
+done
+
+install -d -m 755 $OUT
+MNT=$(mktemp -d); mount -o loop,ro $W/iso/elemental-iso/*.iso $MNT
+cp $MNT/boot/*/loader/linux $MNT/boot/*/loader/initrd $MNT/boot/*/loader/rootfs.squashfs $OUT/
+umount $MNT; rmdir $MNT; rm -rf $W
+
+# The arm64 kernel is gzip-compressed. Decompress it so that the boot loader can load it directly; amd64 skips this step.
+if gzip -t $OUT/linux 2>/dev/null; then zcat $OUT/linux > $OUT/linux.new && mv $OUT/linux.new $OUT/linux; fi
+
+chmod 644 $OUT/*; ls -l $OUT
+```
+
+Continue when `sha256sum -c` prints `OK` and `<output-dir>` holds these three files:
+
+| File | Content |
+|---|---|
+| `linux` | The kernel |
+| `initrd` | The initial RAM disk |
+| `rootfs.squashfs` | The live environment |
+
+Take all three files from the same OS archive. When you move to another version, replace all three.
+
+## Get the Registration Configuration \{#get-registration-config}
+
+Run on a machine that can reach the platform, where `<registration-name>` is the registration of the OS and architecture, and `<namespace>` is the namespace of the registration:
+
+```bash
+REG=$(kubectl -n <namespace> get machineregistration <registration-name> -o jsonpath='{.status.registrationURL}')
+umask 077
+curl -kfsS -o <registration-name>.yaml "$REG"
+```
+
+You need one registration configuration for each OS and architecture. All hosts of that OS and architecture share it. The file holds the registration token: allow only the installation network to reach the HTTP server.
+
+## Upload the Files \{#upload-files}
+
+| File | Location |
+|---|---|
+| `rootfs.squashfs`, `<registration-name>.yaml` | The HTTP server. The live environment downloads them over HTTP after the kernel starts. |
+| `linux`, `initrd` | Anywhere that your boot loader can load them from, over HTTP or TFTP. |
+
+From a machine in the installation network, check that the files can be downloaded:
+
+```bash
+curl -sI http://<http-server>/<path>/rootfs.squashfs | head -1
+curl -s http://<http-server>/<path>/<registration-name>.yaml | grep -c registration
+```
+
+Continue when the first command prints `200 OK` and the second prints a number other than `0`.
+
+## Configure the Boot Entry \{#boot-entry}
+
+Boot `linux` and `initrd` with these kernel parameters:
+
+```text
+root=live:<rootfs-url> ip=dhcp rd.cos.disable security=selinux enforcing=0 console=tty1 <serial-console> elemental.setup=/run/initramfs/live/iso-config stages.initramfs[0].commands[0]="curl -fsS --retry 10 --create-dirs -o /run/initramfs/live/livecd-cloud-config.yaml <registration-config-url>"
+```
+
+| Parameter | Value |
+|---|---|
+| `root=live:<rootfs-url>` | The full HTTP URL of `rootfs.squashfs`. |
+| `ip=dhcp` | The live environment gets its address through DHCP. On a host with several NICs, name the installation NIC, for example `ip=eno1:dhcp`. |
+| `<serial-console>` | amd64: `console=ttyS0,115200`. arm64: `console=ttyAMA0,115200`. |
+| `<registration-config-url>` | The full HTTP URL of `<registration-name>.yaml`. |
+| Other parameters | Use them as shown. |
+
+An iPXE script, the same for amd64 and arm64 except for `<serial-console>`:
+
+```text
+#!ipxe
+set dir http://<http-server>/<os>/<arch>
+initrd ${dir}/initrd
+chain --autofree --replace ${dir}/linux initrd=initrd root=live:${dir}/rootfs.squashfs ip=dhcp rd.cos.disable security=selinux enforcing=0 console=tty1 <serial-console> elemental.setup=/run/initramfs/live/iso-config stages.initramfs[0].commands[0]="curl -fsS --retry 10 --create-dirs -o /run/initramfs/live/livecd-cloud-config.yaml http://<http-server>/<registration-name>.yaml"
+```
+
+- Keep the `chain` command on one line.
+- `initrd=initrd` is required for UEFI boot.
+- Use `snponly.efi` as the iPXE binary. It uses only the NIC that the firmware booted from. Do not use `ipxe.efi` or `snp.efi`.
+
+## Boot the Hosts \{#boot-hosts}
+
+1. Boot the host from the network. The boot loader loads `linux` and `initrd`; then the access log of the HTTP server shows `rootfs.squashfs` and `<registration-name>.yaml`.
+2. Wait until the console of the host shows a login prompt. The host is now in the live environment.
+3. Stop network installation for the host on your PXE server, for example by removing its MAC address from the DHCP host list. The live environment runs from memory and is not affected. When the installation finishes and the host reboots, it boots from its disk and does not install again.
+4. Continue as for ISO boot: the host registers as a `MachineInventory`; select its system disk and approve the install as described in [Select the System Disk and Approve the Install](./register_hosts.mdx#select-system-disk), then [Confirm the Registration](./register_hosts.mdx#confirm-registration).
+
+If you skip step 3 and the host boots the live environment again after the installation, its `MachineInventory` returns to `AwaitingTarget`; see [Troubleshooting](./register_hosts.mdx#troubleshooting) of Register Hosts.
+
+## Troubleshooting \{#troubleshooting}
+
+| Result | Action |
+|---|---|
+| An arm64 host stops after it loads `linux` | Check that `linux` is decompressed, as in the last command of [Extract the Boot Files](#extract-boot-files). |
+| The host drops to the emergency shell after it downloads `rootfs.squashfs` | Check that the three boot files come from the same OS archive, that `<rootfs-url>` can be reached, that the host has enough memory, and, on a host with several NICs, that `ip=` names the installation NIC. |
+| The host is in the live environment, but no `MachineInventory` appears | Check that the access log of the HTTP server shows `<registration-name>.yaml`; if not, check `<registration-config-url>`. On the host console, run `journalctl -u elemental-register-install`. For an `x509` error, get the registration configuration again as described in [Get the Registration Configuration](#get-registration-config). For other causes, see [Troubleshooting](./register_hosts.mdx#troubleshooting) of Register Hosts. |
+
+## Example PXE Server Configuration \{#example-pxe-server}
+
+This example uses dnsmasq for DHCP and TFTP, an HTTP server, and iPXE. Adapt it to your site.
+
+### iPXE Binaries
+
+| Architecture | Package | File |
+|---|---|---|
+| amd64 | Ubuntu or Debian: `ipxe` | `/usr/lib/ipxe/snponly.efi` |
+| amd64 | RHEL or Rocky Linux: `ipxe-bootimgs-x86` | `/usr/share/ipxe/ipxe-snponly-x86_64.efi` |
+| arm64 | RHEL or Rocky Linux 9: `ipxe-bootimgs-aarch64` | `/usr/share/ipxe/arm64-efi/snponly.efi` |
+
+Copy them to `/srv/pxe/snponly-x86_64.efi` and `/srv/pxe/snponly-arm64.efi`.
+
+### Directory Layout
+
+The HTTP server serves `/srv/pxe` as `http://<pxe-server>/`:
+
+```text
+/srv/pxe/
+├── snponly-x86_64.efi
+├── snponly-arm64.efi
+├── install.ipxe                 # entry script
+├── <registration-name>.yaml     # one for each OS and architecture
+├── m55/x86_64/{linux,initrd,rootfs.squashfs,install.ipxe}
+├── ku/x86_64/...   ku/arm64/...
+└── ko/x86_64/...   ko/arm64/...
+```
+
+### Entry Script
+
+`/srv/pxe/install.ipxe` selects the OS of each host by MAC address. A host that is not listed boots from its next boot entry.
+
+```text
+#!ipxe
+iseq ${mac} <host-1-mac> && chain --replace http://<pxe-server>/ku/${buildarch}/install.ipxe ||
+iseq ${mac} <host-2-mac> && chain --replace http://<pxe-server>/m55/x86_64/install.ipxe ||
+exit
+```
+
+iPXE sets `${buildarch}` to `x86_64` on amd64 and to `arm64` on arm64, which match the directory names.
+
+### OS Boot Script
+
+`/srv/pxe/<os>/<arch>/install.ipxe` is the iPXE script in [Configure the Boot Entry](#boot-entry), with `<http-server>` set to `<pxe-server>`.
+
+### dnsmasq
+
+`/etc/dnsmasq.d/pxe.conf`:
+
+```ini
+port=0
+interface=<installation-nic>
+bind-interfaces
+dhcp-authoritative
+dhcp-range=<first-ip>,<last-ip>,<netmask>,12h
+dhcp-option=option:router,<gateway>
+dhcp-option=option:dns-server,<dns>
+log-dhcp
+
+# Give addresses only to the listed NICs
+dhcp-host=<host-mac>,<host-ip>
+dhcp-ignore=tag:!known
+
+# Requests from iPXE (user class iPXE): send the entry script
+dhcp-userclass=set:ipxe,iPXE
+dhcp-boot=tag:ipxe,http://<pxe-server>/install.ipxe
+
+# UEFI HTTP boot: amd64 client architecture 16, arm64 client architecture 19
+dhcp-match=set:x86http,option:client-arch,16
+dhcp-boot=tag:x86http,tag:!ipxe,http://<pxe-server>/snponly-x86_64.efi
+dhcp-option-force=tag:x86http,60,HTTPClient
+dhcp-match=set:armhttp,option:client-arch,19
+dhcp-boot=tag:armhttp,tag:!ipxe,http://<pxe-server>/snponly-arm64.efi
+dhcp-option-force=tag:armhttp,60,HTTPClient
+
+# UEFI PXE boot over TFTP: amd64 client architectures 7 and 9, arm64 client architecture 11
+enable-tftp
+tftp-root=/srv/pxe
+dhcp-match=set:x86pxe,option:client-arch,7
+dhcp-match=set:x86pxe,option:client-arch,9
+dhcp-boot=tag:x86pxe,tag:!ipxe,snponly-x86_64.efi
+dhcp-match=set:armpxe,option:client-arch,11
+dhcp-boot=tag:armpxe,tag:!ipxe,snponly-arm64.efi
+```
+
+In this example, to stop network installation for a host, remove its MAC address from the entry script and from `dhcp-host`.
+
+## Next Steps
+
+- [Create a Cluster](./create_cluster.mdx) from available hosts.
