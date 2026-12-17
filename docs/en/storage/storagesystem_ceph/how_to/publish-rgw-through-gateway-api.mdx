@@ -1,0 +1,180 @@
+---
+weight: 77
+---
+
+# Publishing Ceph RGW Through Gateway API
+
+## Overview
+
+The **External Access** switch of an object storage pool creates a NodePort Service. If you prefer the
+platform's Gateway API ingress path, you can publish the Ceph RGW endpoint yourself with an Envoy Gateway
+`Gateway` and an `HTTPRoute`. The Gateway forwards S3 requests to the RGW Service that Rook creates for
+the `CephObjectStore`. This procedure does not change the Ceph cluster or the object store.
+
+## Prerequisites
+
+- The **Alauda Container Platform Gateway API Controller** is installed and an `EnvoyGatewayCtl` exists.
+  The `GatewayClass` is named `<namespace>-<name>`; for the recommended default `cpaas-default` in the
+  `envoy-gateway-operator` namespace, it is `envoy-gateway-operator-cpaas-default`. For details, see
+  [Alauda Container Platform Gateway API Controller](/networking/operators/envoy_gateway_operator.mdx).
+- The object storage pool, a `CephObjectStore` named `<store>`, is in the `Ready` phase in the
+  `rook-ceph` namespace. For how to create the pool, see
+  [Managing Storage Pools](../functions/pool_management.mdx).
+- You have a hostname for the S3 endpoint, for example `s3.example.com`, and a DNS record that points it
+  to the Gateway data-plane address.
+
+The examples put the `Gateway` and `HTTPRoute` in the same namespace as the RGW Service. A Route in the
+same namespace as its backend does not need a `ReferenceGrant`. Replace `<store>`, the hostname, and the
+GatewayClass name with values from your environment.
+
+## Procedure
+
+### Step 1: Confirm the RGW Service
+
+```shell
+kubectl -n rook-ceph get cephobjectstore <store> -o jsonpath='{.spec.gateway.port}{"\n"}'
+kubectl -n rook-ceph get svc rook-ceph-rgw-<store>
+```
+
+Rook names the Service `rook-ceph-rgw-<store>` and exposes the RGW port configured by
+`spec.gateway.port`. The examples use port `7480`. If your object store uses another port, use that
+port in the `HTTPRoute` below.
+
+### Step 2: Create the EnvoyProxy, Gateway, and HTTPRoute
+
+The `EnvoyProxy` sets the type of the data-plane Service. Use `LoadBalancer` when your cluster has a
+LoadBalancer implementation such as MetalLB (recommended). Without one, change `envoyService.type` to
+`NodePort` and use the NodePort of port `80`; see
+[Configure GatewayAPI Gateway](/networking/functions/configure_gatewayapi_gateway.mdx#service_type) for
+how to read it. `ClusterIP` is enough when clients only run inside the cluster.
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: rgw-s3
+  namespace: rook-ceph
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: LoadBalancer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: rgw-s3
+  namespace: rook-ceph
+spec:
+  gatewayClassName: envoy-gateway-operator-cpaas-default
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: rgw-s3
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      hostname: s3.example.com
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: rgw-s3
+  namespace: rook-ceph
+spec:
+  parentRefs:
+    - name: rgw-s3
+      sectionName: http
+  hostnames:
+    - s3.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: rook-ceph-rgw-<store>
+          port: 7480
+```
+
+Apply the manifest and wait for the Gateway to be programmed:
+
+```shell
+kubectl apply -f rgw-gateway.yaml
+kubectl -n rook-ceph get gateway rgw-s3 -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
+kubectl -n rook-ceph get httproute rgw-s3 -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status}{"\n"}{end}'
+```
+
+The Gateway reports `Programmed=True`, and the HTTPRoute reports `Accepted=True` and
+`ResolvedRefs=True`. If `ResolvedRefs` is `False`, confirm the Service name, namespace, and port.
+
+:::note
+Do not rewrite the `Host` header on this route. An S3 client signs the host it sends; if a filter
+changes the `Host` header before the request reaches RGW, RGW rejects the signature.
+:::
+
+### Step 3: Resolve the data-plane address
+
+The Envoy data-plane Service runs in the namespace of the `EnvoyGatewayCtl`, which is not necessarily
+the Gateway namespace. Find it by the label of its Gateway:
+
+```shell
+kubectl get svc -A -l gateway.envoyproxy.io/owning-gateway-name=rgw-s3 -o wide
+```
+
+For `LoadBalancer`, use the `EXTERNAL-IP` of that Service. For `NodePort`, use a node IP and the
+NodePort of port `80`. Point the DNS record of `s3.example.com` at this address. When the Gateway
+listener uses a hostname, the request's `Host` header must match both the listener hostname and
+`HTTPRoute.spec.hostnames`.
+
+### Step 4: Verify S3 access through the Gateway
+
+Use the access key and secret of an object store user, as described in
+[Create Ceph Object Store User](./create_object_user.mdx). Configure the S3 client endpoint to
+`http://s3.example.com`. The following example uses the AWS CLI:
+
+```shell
+export AWS_ACCESS_KEY_ID=<access-key>
+export AWS_SECRET_ACCESS_KEY=<secret-key>
+
+aws s3api list-buckets \
+  --endpoint-url http://s3.example.com \
+  --region <store>
+```
+
+Use the `CephObjectStore` name as the region for signature V4. For path-style requests the client sends
+requests such as `http://s3.example.com/<bucket>/<key>`; the `HTTPRoute` above matches every path.
+To use virtual-hosted-style bucket addresses such as `https://<bucket>.s3.example.com`, add a wildcard
+hostname (`*.s3.example.com`) to both the listener and the `HTTPRoute`, and configure the RGW DNS name
+for the store accordingly.
+
+To use HTTPS, add an HTTPS listener on port `443` with `tls.certificateRefs`, then use an
+`https://` endpoint in the S3 client. See
+[Configure GatewayAPI Gateway](/networking/functions/configure_gatewayapi_gateway.mdx) for the
+listener fields.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| `404` returned by the Gateway | Verify `HTTPRoute.spec.hostnames` and the Gateway listener `hostname` both match the request's `Host` header. |
+| `503` returned by the Gateway | Confirm the `CephObjectStore` is `Ready`, the RGW Service is `rook-ceph-rgw-<store>`, and the backend port equals `spec.gateway.port`. |
+| `AccessDenied` with an RGW XML body | The request reached RGW. Check the S3 access key, secret key, and signature. |
+| `SignatureDoesNotMatch` | Sign the endpoint hostname and do not change the `Host` header on the route. Use the `CephObjectStore` name as the signing region. |
+
+## Clean Up
+
+Delete the `HTTPRoute`, the `Gateway`, and the `EnvoyProxy` when the route is no longer needed. The
+object storage, its pools, and the RGW Service remain unchanged:
+
+```shell
+kubectl -n rook-ceph delete httproute rgw-s3
+kubectl -n rook-ceph delete gateway rgw-s3
+kubectl -n rook-ceph delete envoyproxy rgw-s3
+```
