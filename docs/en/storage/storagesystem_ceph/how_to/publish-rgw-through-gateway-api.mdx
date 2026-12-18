@@ -18,8 +18,7 @@ The platform networking administrator must first prepare the Gateway API control
 This page starts after that preparation and configures the RGW route plus any required policy attachments.
 
 `Gateway` and `HTTPRoute` are standard Gateway API resources. ACP's Envoy Gateway adds implementation-specific
-resources such as `EnvoyGatewayCtl`, `EnvoyProxy`, and `ClientTrafficPolicy`. `BackendTLSPolicy` is a Gateway API
-policy resource whose support and fields depend on the installed controller. The shared Gateway owner manages
+resources such as `EnvoyGatewayCtl`, `EnvoyProxy`, and `ClientTrafficPolicy`. The shared Gateway owner manages
 these controller-specific resources. A namespace developer or project administrator only needs permission to
 create an `HTTPRoute` in the namespace where the RGW Service exists.
 
@@ -33,6 +32,9 @@ create an `HTTPRoute` in the namespace where the RGW Service exists.
 - You have an organization-managed DNS hostname for the S3 endpoint, for example `s3.storage.example.org`. Any
   chosen name must be a valid DNS name, resolve to the Gateway address, and be covered by the Gateway HTTPS
   listener's certificate.
+- The Gateway listener hostname is empty, exactly matches the HTTPRoute hostname, or intersects it through a
+  compatible wildcard hostname. A certificate covering the hostname is not sufficient when the listener and Route
+  hostnames do not intersect.
 - DNS for the S3 hostname resolves to the externally reachable Gateway address. For a NodePort Gateway, the
   endpoint also includes the assigned NodePort.
 - You have an object store user access key and secret key.
@@ -41,9 +43,8 @@ The examples create the `HTTPRoute` in `rook-ceph`, where the RGW Service exists
 namespace, the Gateway listener must explicitly allow Routes from `rook-ceph`. Because the backend Service and
 Route are in the same namespace, a `ReferenceGrant` is not needed for the backend reference.
 
-The external TLS certificate on the Gateway and the TLS certificate used by RGW are separate settings. This page
-uses HTTP from the Gateway data plane to RGW by default. See [Use HTTPS between the Gateway and RGW](#backend-tls)
-when RGW itself listens on HTTPS.
+The Gateway terminates external HTTPS and forwards HTTP to the default RGW Service port configured by
+`.spec.gateway.port`. This page does not configure TLS on the RGW backend.
 
 ## Procedure
 
@@ -51,14 +52,13 @@ when RGW itself listens on HTTPS.
 
 ```shell
 kubectl -n rook-ceph get cephobjectstore <store> \
-  -o jsonpath='{.status.phase}{" gateway-port="}{.spec.gateway.port}{" secure-port="}{.spec.gateway.securePort}{"\n"}'
+  -o jsonpath='{.status.phase}{" gateway-port="}{.spec.gateway.port}{"\n"}'
 kubectl -n rook-ceph get svc rook-ceph-rgw-<store> -o wide
 kubectl -n rook-ceph get svc rook-ceph-rgw-<store> \
   -o jsonpath='{range .spec.ports[*]}{.name}={.port}{"\n"}{end}'
 ```
 
-Rook normally names the Service `rook-ceph-rgw-<store>`. Use `.spec.gateway.port` for the default HTTP backend.
-If `.spec.gateway.securePort` is configured, use that port and configure `BackendTLSPolicy` as described below.
+Rook normally names the Service `rook-ceph-rgw-<store>`. Use `.spec.gateway.port` for the HTTP backend.
 
 ### Step 2: Create an HTTPRoute on the existing HTTPS listener
 
@@ -93,7 +93,7 @@ spec:
         - group: ""
           kind: Service
           name: rook-ceph-rgw-<store>
-          port: <backend-port> # use .spec.gateway.port, or .spec.gateway.securePort with BackendTLSPolicy
+          port: <backend-port> # use .spec.gateway.port from Step 1
 ```
 
 Apply the route and check its status:
@@ -121,6 +121,10 @@ S3 keys can contain adjacent slashes or percent-encoded slashes, and a path chan
 signature fail. The Gateway owner should attach the following Envoy Gateway `ClientTrafficPolicy` to the Gateway
 listener. The policy must be created in the Gateway namespace and may require platform administrator permission.
 
+This policy applies to every Route attached to the selected listener. The Gateway owner should prefer a dedicated
+listener or Gateway for RGW. When a shared listener is used, the owner must confirm that disabling slash merging
+and preserving escaped slashes will not change the behavior of other applications.
+
 ```yaml
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: ClientTrafficPolicy
@@ -142,50 +146,14 @@ This preserves adjacent slashes and leaves escaped slash sequences unchanged. It
 non-standard URI safe. Test object keys containing `%2F`, `%5C`, `//`, or dot segments with the S3 client used by
 your organization. Do not use path-based authorization rules that assume those forms are equivalent.
 
-### Step 4: Use HTTPS between the Gateway and RGW \{#backend-tls}
-
-External HTTPS termination at the Gateway does not automatically encrypt the hop from Envoy to RGW. If the
-`CephObjectStore` configures `spec.gateway.securePort` and `spec.gateway.sslCertificateRef`, use the secure RGW
-Service port in the `HTTPRoute` and attach a `BackendTLSPolicy`. The example uses the `v1` form served by ACP 4.3
-and later. For ACP 4.2, use `gateway.networking.k8s.io/v1alpha3` with the same `targetRefs` and `validation`
-fields. See [Gateway API CRD versions](/networking/how_to/gatewayapi_crd_versions.mdx) before applying the policy.
-
-The policy's trust Secret must contain a PEM-encoded CA certificate in the `ca.crt` key. The RGW server
-certificate Secret is not automatically a CA bundle. For a self-signed RGW certificate, use the certificate as a
-trust anchor only when it is issued in a form accepted by the platform's Envoy Gateway version. Otherwise create a
-small private CA, issue the RGW certificate from it, and put the CA certificate in the trust Secret.
-
-```yaml
-apiVersion: gateway.networking.k8s.io/v1
-kind: BackendTLSPolicy
-metadata:
-  name: rgw-s3-backend-tls
-  namespace: rook-ceph
-spec:
-  targetRefs:
-    - group: ""
-      kind: Service
-      name: rook-ceph-rgw-<store>
-      sectionName: <secure-service-port-name>
-  validation:
-    hostname: <hostname-in-rgw-certificate>
-    cACertificateRefs:
-      - group: ""
-        kind: Secret
-        name: <rgw-ca-secret>
-```
-
-Use the actual Service port name from Step 1. The `validation.hostname` value must match a SAN in the RGW server
-certificate and is also used as the backend TLS SNI. The Gateway-facing certificate and this backend trust chain
-can be different certificates.
-
-### Step 5: Resolve the external endpoint
+### Step 4: Resolve the external endpoint
 
 Use the endpoint supplied by the Gateway owner or shown in the Gateway networking page. You do not need access to
 the namespace where Envoy Gateway is installed.
 
-- For a `LoadBalancer` Gateway, the DNS record points to the Gateway Service external IP or VIP. The endpoint is
-  `https://s3.storage.example.org`.
+- For a `LoadBalancer` Gateway, the DNS record points to the Gateway Service external IP or VIP. When the HTTPS
+  listener uses port 443, the endpoint is `https://s3.storage.example.org`. When it uses another port, include it,
+  for example `https://s3.storage.example.org:8443`.
 - For a `NodePort` Gateway, the DNS record points to a reachable node IP, and the endpoint must include the
   assigned NodePort, for example `https://s3.storage.example.org:31443`. DNS records do not carry port numbers.
   Use the NodePort shown by the Gateway page or provided by the Gateway owner.
@@ -193,10 +161,10 @@ the namespace where Envoy Gateway is installed.
 The S3 client's hostname must remain `s3.storage.example.org` even when the connection uses a NodePort. The
 hostname must match the Gateway listener, the HTTPRoute, the TLS certificate, and the SigV4 canonical host.
 
-### Step 6: Verify S3 access through the Gateway
+### Step 5: Verify S3 access through the Gateway
 
 Use the access key and secret of an object store user, as described in
-[Create Ceph Object Store User](./create_object_user.mdx). Set `S3_ENDPOINT` to the endpoint from Step 5.
+[Create Ceph Object Store User](./create_object_user.mdx). Set `S3_ENDPOINT` to the endpoint from Step 4.
 
 ```shell
 export AWS_ACCESS_KEY_ID=<access-key>
@@ -208,53 +176,31 @@ aws s3api list-buckets \
   --region <store>
 ```
 
-For a NodePort endpoint, include the port in `S3_ENDPOINT`:
+If the HTTPS listener uses a non-standard LoadBalancer port, include it in `S3_ENDPOINT`, for example:
 
 ```shell
-export S3_ENDPOINT=https://s3.storage.example.org:<nodePort>
+export S3_ENDPOINT=https://s3.storage.example.org:8443
+```
+
+For a NodePort endpoint, use the assigned NodePort instead:
+
+```shell
+export S3_ENDPOINT=https://s3.storage.example.org:31443
 ```
 
 Use the `CephObjectStore` name as the SigV4 signing region. Before production use, verify a small object, an object
 key containing special characters, and a large object download. For path-style requests, the route matches every
-path below `https://s3.storage.example.org`.
-
-### Step 7: Configure virtual-hosted-style bucket addressing when required
-
-Path-style addressing is the default and only needs the exact S3 hostname. Virtual-hosted-style addressing uses a
-bucket-specific hostname such as `bucket.s3.storage.example.org` and requires coordinated changes by the Gateway
-and Ceph administrators:
-
-1. Ask the Gateway owner to add or select an HTTPS listener whose hostname is `*.s3.storage.example.org`. Its
-   certificate must cover the wildcard name. Keep the listener on port 443 and allow Routes from `rook-ceph`.
-2. Set the `HTTPRoute.spec.hostnames` value to `*.s3.storage.example.org` and set its `parentRefs.sectionName`
-   to the wildcard listener name.
-3. Create a wildcard DNS record that points to the same Gateway endpoint.
-4. Configure Rook hosting settings for the object store. In `spec.hosting.dnsNames`, list the base DNS name without
-   the `*.` prefix, for example `s3.storage.example.org`. If Rook should advertise the external endpoint to users,
-   also configure `spec.hosting.advertiseEndpoint` with all three fields, for example:
-
-   ```yaml
-   advertiseEndpoint:
-     dnsName: s3.storage.example.org
-     port: <external-port>
-     useTls: true
-   ```
-
-   Use `443` for a LoadBalancer endpoint or the assigned NodePort when that is the externally used port.
-
-The exact hostname and wildcard certificate are owned by the Gateway and DNS administrators. Do not change the
-S3 `Host` header after SigV4 signing.
+path below the configured S3 endpoint.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
 | `404` returned by the Gateway | Confirm the request hostname matches the listener and `HTTPRoute.spec.hostnames`, and that the route points to the correct listener section. |
-| `503` returned by the Gateway | Confirm the `CephObjectStore` is `Ready`, the RGW Service is `rook-ceph-rgw-<store>`, and the backend port matches `spec.gateway.port` or `spec.gateway.securePort`. |
+| `503` returned by the Gateway | Confirm the `CephObjectStore` is `Ready`, the RGW Service is `rook-ceph-rgw-<store>`, and the backend port matches `spec.gateway.port`. |
 | Large download stops at a fixed duration | Set `HTTPRoute.rules[].timeouts.request` and `backendRequest` to `0s`, or to values longer than the expected transfer. |
 | `SignatureDoesNotMatch` for keys with special characters | Ask the Gateway owner to apply the path-preservation `ClientTrafficPolicy`. Do not rewrite the path or `Host` header. |
 | TLS handshake error at the client | Check the Gateway certificate, S3 hostname, DNS address, and NodePort. The client must use `https://`. |
-| TLS handshake error between Envoy and RGW | Check `BackendTLSPolicy`, the secure Service port, the SNI hostname, and the Secret's `ca.crt` trust bundle. |
 | `AccessDenied` with an RGW XML body | The request reached RGW. Check the access key, secret key, and SigV4 region. |
 
 ## Clean Up
@@ -264,6 +210,5 @@ listener, its EnvoyProxy, or the Envoy Gateway installation.
 
 ```shell
 kubectl -n rook-ceph delete httproute rgw-s3 --wait=true --timeout=5m
-kubectl -n rook-ceph delete backendtlspolicy rgw-s3-backend-tls --ignore-not-found
 kubectl -n <gateway-namespace> delete clienttrafficpolicy rgw-s3-path-preservation --ignore-not-found
 ```
