@@ -11,11 +11,13 @@ queries:
 
 # Boot Hosts over PXE
 
-A host can boot the live environment over the network instead of from the ISO. Only the boot step differs:
+A host can boot the live environment (the temporary in-memory Linux system that registers the host and installs Alauda OS to disk) over the network instead of from the ISO. Use PXE boot only when registering new bare metal hosts for the first time—during `global` cluster installation, for a new workload cluster, or when adding new hosts to expand an existing cluster. Hosts that are already registered do not need PXE or ISO boot again when a cluster uses, scales, or upgrades them.
+
+Only the boot step differs from ISO boot:
 
 | | ISO boot | PXE boot |
 |---|---|---|
-| Where the live environment comes from | The ISO built on the `global` cluster, on a USB drive or the virtual CD of the BMC | Your PXE server, over the network |
+| Where the live environment comes from | The ISO built on the `global` cluster (or on the bootstrap cluster during `global` cluster installation), on a USB drive or the virtual CD of the BMC | Your PXE server, over the network |
 | Where the registration configuration comes from | Written into the ISO when it is built | Served by your HTTP server at boot |
 | After the host is in the live environment | Register, select the system disk, approve the install | The same as ISO boot |
 
@@ -25,7 +27,8 @@ You provide and configure the PXE server: DHCP, TFTP or HTTP, and the boot loade
 
 - The registration of each OS and architecture of the hosts exists. PXE boot uses the same registration as ISO boot:
   - For the hosts of workload clusters, create it as described in [Prepare Alauda OS for Hosts](./prepare_os.mdx).
-  - For the hosts of the `global` cluster, the first run of `create` creates it in the bootstrap cluster; see [Build the Installation ISO](../../../install/alauda_os/bare-metal/create_cluster.mdx#build-iso).
+  - For the hosts of the `global` cluster during its installation, the first run of `create` creates it in the bootstrap cluster; see [Build the Installation ISO](../../../install/alauda_os/bare-metal/create_cluster.mdx#build-iso).
+  - For adding hosts to an existing `global` cluster, create a `global-` registration as described in [Registering Hosts for the `global` Cluster](../../../configure/nodes/alauda_os/bare-metal.mdx#global-hosts).
 - The hosts are prepared as described in [Prepare the Hosts](./register_hosts.mdx#prepare-hosts). Instead of booting the virtual CD or ISO first, enable network boot on the NIC that boots the host, and put it before the disks in the boot order.
 - An HTTP server that the installation network can reach.
 - The hosts boot in UEFI mode and have at least 8 GB of memory, because the live environment runs from memory.
@@ -49,11 +52,11 @@ The name of the OS archive and the directories on the PXE server write the archi
 
 `<dir-arch>` matches the value of `${buildarch}` in iPXE.
 
-Run as root on any Linux host that has `tar` and `jq`, and at least twice the archive size of free temporary space:
+Run as root on any Linux host that has `tar` and `jq`, and at least twice the archive size of free temporary space. Replace `<version>` and `<timestamp>` with the values from your downloaded archive name (for example `alaudaos-45.ku.202612101115-0.x86_64.tar`), and `<output-dir>` with the local staging directory (for example `/srv/pxe`):
 
 ```bash
-F=alaudaos-<version>.<os>.<timestamp>-0.<archive-arch>.tar   # for example alaudaos-45.ku.202612101115-0.x86_64.tar
-OUT=<output-dir>/<os>/<dir-arch>                               # for example /srv/pxe/ku/x86_64
+F=alaudaos-<version>.<os>.<timestamp>-0.<archive-arch>.tar
+OUT=<output-dir>/<os>/<dir-arch>
 
 sha256sum -c $F.checksum
 
@@ -70,13 +73,12 @@ MNT=$(mktemp -d); mount -o loop,ro $W/iso/elemental-iso/*.iso $MNT
 cp $MNT/boot/*/loader/linux $MNT/boot/*/loader/initrd $MNT/boot/*/loader/rootfs.squashfs $OUT/
 umount $MNT; rmdir $MNT; rm -rf $W
 
-# The arm64 kernel is gzip-compressed. Decompress it so that the boot loader can load it directly; amd64 skips this step.
 if gzip -t $OUT/linux 2>/dev/null; then zcat $OUT/linux > $OUT/linux.new && mv $OUT/linux.new $OUT/linux; fi
 
 chmod 644 $OUT/*; ls -l $OUT
 ```
 
-Continue when `sha256sum -c` prints `OK` and `<output-dir>/<os>/<dir-arch>` holds these three files:
+The `gzip -t` and `zcat` command decompresses the `arm64` kernel so that the boot loader can load it directly; `amd64` skips this step. Continue when `sha256sum -c` prints `OK` and `<output-dir>/<os>/<dir-arch>` holds these three files:
 
 | File | Content |
 |---|---|
@@ -88,32 +90,53 @@ Take all three files from the same OS archive. When you move to another version,
 
 ## Get the Registration Configuration \{#get-registration-config}
 
-Run `kubectl` against the cluster that the hosts register with:
+Download the registration configuration from the cluster that the hosts register with, using `ac`.
 
-| Hosts | Cluster | Registration |
-|---|---|---|
-| Hosts of workload clusters | The `global` cluster | The registration that you created for the OS and architecture |
-| Hosts of the `global` cluster, during its installation | The bootstrap cluster. The `global` cluster does not exist yet. On the bootstrap node, first run `export KUBECONFIG=/var/cpaas/data/alauda.kubeconfig`. | `global-registration` |
+### Workload Cluster Hosts and Day-2 `global` Cluster Hosts
 
-1. List the registrations to find `<namespace>` and `<registration-name>`:
+Run these commands from a machine where `ac` is logged in to ACP:
+
+1. Switch to the `global` cluster and list the registrations to find `<namespace>` and `<registration-name>`:
 
    ```bash
-   kubectl get machineregistrations.elemental.cattle.io -A
+   ac config use-cluster global
+   ac get machineregistrations.elemental.cattle.io -A
    ```
 
-2. Get the URL of the registration:
+2. Get the registration URL:
 
    ```bash
-   REG=$(kubectl -n <namespace> get machineregistrations.elemental.cattle.io <registration-name> -o jsonpath='{.status.registrationURL}')
+   REG=$(ac -n <namespace> get machineregistrations.elemental.cattle.io <registration-name> -o jsonpath='{.status.registrationURL}')
    [ -n "$REG" ] && echo OK || echo "registration URL is empty"
    ```
 
-   Continue when the command prints `OK`. Otherwise, check the name, the namespace, and the cluster that `kubectl` uses.
+   Continue when the command prints `OK`. Otherwise, check `<registration-name>`, `<namespace>`, and that `ac` targets the `global` cluster.
 
 3. Download the registration configuration:
 
    ```bash
    (umask 077; curl -kfsS -o <registration-name>.yaml "$REG")
+   ```
+
+### `global` Cluster Hosts During Installation
+
+During `global` cluster installation, the `global` cluster does not exist yet and hosts register with the bootstrap cluster using `global-registration`. On the bootstrap node, where `<extract-dir>` is the extracted Core Package `installer/` directory and `<arch>` is the bootstrap node architecture:
+
+1. Get the registration URL from the bootstrap cluster:
+
+   ```bash
+   REG=$(<extract-dir>/res/<arch>/ac --kubeconfig /var/cpaas/data/alauda.kubeconfig \
+     -n cpaas-system get machineregistrations.elemental.cattle.io global-registration \
+     -o jsonpath='{.status.registrationURL}')
+   [ -n "$REG" ] && echo OK || echo "registration URL is empty"
+   ```
+
+   Continue when the command prints `OK`.
+
+2. Download the registration configuration:
+
+   ```bash
+   (umask 077; curl -kfsS -o global-registration.yaml "$REG")
    ```
 
 The registration configuration of the bootstrap cluster is only for the installation of the `global` cluster. Do not use it for other hosts.
@@ -128,7 +151,9 @@ You need one registration configuration for each OS and architecture. All hosts 
 | `<registration-name>.yaml` | The root directory of the HTTP server, readable by the HTTP server. It is downloaded over HTTP after the kernel starts. |
 | `linux`, `initrd` | Where your boot loader can load them from, over HTTP or TFTP. The iPXE script on this page loads them from `/<os>/<dir-arch>/` on the HTTP server. |
 
-From a machine in the installation network, check that the files can be downloaded:
+Because `<registration-name>.yaml` was created with `umask 077` (mode `0600`), adjust its ownership or permissions after copying it to the HTTP server root so that the HTTP server process can read it (for example, `chown` it to the HTTP server user with mode `0640`, or `chmod 644` when the server is reachable only from the installation network); otherwise requests return `403`.
+
+From a machine in the installation network, where `<http-server>` is the host or address of your HTTP server, check that the files can be downloaded:
 
 ```bash
 curl -sI http://<http-server>/<os>/<dir-arch>/rootfs.squashfs | head -1
@@ -279,4 +304,6 @@ In this example, to stop network installation for a host, remove its MAC address
 
 ## Next Steps
 
-- [Create a Cluster](./create_cluster.mdx) from available hosts.
+- Create a workload cluster from available hosts: [Create a Cluster](./create_cluster.mdx).
+- Add nodes or a worker node group to an existing cluster: [Manage Nodes on Bare Metal](../../../configure/nodes/alauda_os/bare-metal.mdx).
+- Continue installing the `global` cluster: [Create the Pools](../../../install/alauda_os/bare-metal/create_cluster.mdx#create-pools).
