@@ -481,6 +481,65 @@ kubectl patch envoyproxy $GATEWAY_NAME -n $GATEWAY_NS --type='json' -p='[
 ]'
 ```
 
+### Verify TCP and TLS connection capacity \{#verify-tcp-tls-connection-capacity}
+
+If the Envoy Gateway data plane dashboard includes the TCP/TLS connection charts, select the
+Gateway namespace, Gateway, and **TCP/TLS Route** to compare metrics by proxy Pod. You can also
+query the metrics directly. Sustained
+`envoy_cluster_upstream_cx_active` near the configured limit together with a rising
+`envoy_cluster_upstream_cx_overflow` counter indicates connection pressure. When access logs
+are enabled, rejected connections can show the `UO` response flag. Use
+`increase(envoy_cluster_upstream_cx_overflow[5m])` to distinguish recent overflows from earlier ones.
+
+To raise the per-replica limit, follow
+[Set the upstream connection limit for TCPRoute and TLSRoute](../functions/configure_gatewayapi_policy.mdx#set-upstream-connection-limit).
+After applying the policy, verify the value on an Envoy data plane Pod serving the route.
+Set `PROXY_NAMESPACE` and `PROXY_POD` to the namespace and name of that Pod, then
+port-forward the admin endpoint:
+
+```bash
+kubectl -n "$PROXY_NAMESPACE" port-forward "pod/$PROXY_POD" 19000:19000
+```
+
+From another terminal, list the connection thresholds for TCP and TLS upstream clusters:
+
+```bash
+curl -fsS http://127.0.0.1:19000/config_dump |
+  jq '.configs[].dynamic_active_clusters[]?.cluster
+    | select(.name | test("^(tcproute|tlsroute)/"))
+    | {name, thresholds: .circuit_breakers.thresholds}'
+```
+
+Find the cluster for your route and check its `max_connections` value. If the policy is
+accepted but the configured limit does not appear, check the installed Envoy Gateway version
+before relying on the higher limit. Repeat a representative connection test and verify
+that the active count can exceed the old limit without new overflows.
+
+#### Scale out a Gateway exposed by a MetalLB Layer 2 VIP
+
+MetalLB Layer 2 advertises the VIP from one node at a time. The generated Envoy
+`LoadBalancer` Service determines which replicas can receive connections through that node.
+
+- With `externalTrafficPolicy: Local`, the VIP node forwards traffic to Envoy Pods on that
+  node. Client source IPs are preserved. Replicas on other nodes provide failover capacity,
+  while the VIP's current connection capacity depends on the local Pods.
+- With `externalTrafficPolicy: Cluster`, the VIP node can forward new connections to ready
+  Envoy Pods on other nodes. Cross-node forwarding can change the source IP observed by
+  Envoy. Per-replica load depends on traffic distribution and the lifetime of existing connections.
+
+Set `spec.provider.kubernetes.envoyService.externalTrafficPolicy` to `Cluster` in the
+`EnvoyProxy` associated with the Gateway. Set `ENVOY_SERVICE` to the name of the generated
+`LoadBalancer` Service and confirm its effective policy:
+
+```bash
+kubectl -n "$PROXY_NAMESPACE" get svc "$ENVOY_SERVICE" \
+  -o jsonpath='{.spec.externalTrafficPolicy}{"\n"}'
+```
+
+Check that ready replicas are running on the intended nodes. Open new connections through
+the VIP and compare active connections and overflows per Pod. For details on VIP
+advertisements and forwarding, see [MetalLB traffic policies](https://metallb.io/usage/#traffic-policies).
+
 ### How To Configure HSTS \{#configure_hsts}
 
 HTTP Strict Transport Security (HSTS) tells browsers to interact with a hostname only over HTTPS. ACP configures HSTS
