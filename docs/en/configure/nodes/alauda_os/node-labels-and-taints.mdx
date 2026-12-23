@@ -20,7 +20,7 @@ All nodes in a `MachineDeployment` (worker node pool) share the same template co
 | Target on `Node` | Where to declare | Synced keys | How changes apply to existing nodes |
 | --- | --- | --- | --- |
 | Labels (built-in domains) | `MachineDeployment.spec.template.metadata.labels` (worker) or `KubeadmControlPlane.spec.machineTemplate.metadata.labels` (control plane) | `node-role.kubernetes.io/*`, `node-restriction.kubernetes.io/*` (and subdomains), `node.cluster.x-k8s.io/*` (and subdomains) | Synced to existing `Node` objects without replacing them |
-| Labels (other custom prefixes) | `KubeadmConfigTemplate` `spec.template.spec.joinConfiguration.nodeRegistration.kubeletExtraArgs.node-labels` (worker) or `KubeadmControlPlane` `kubeletExtraArgs.node-labels` (control plane) | Any valid Kubernetes label key | Applies only to newly created or replaced nodes |
+| Labels (other custom prefixes) | `KubeadmConfigTemplate` `spec.template.spec.joinConfiguration.nodeRegistration.kubeletExtraArgs.node-labels` (worker) or `KubeadmControlPlane` `kubeletExtraArgs.node-labels` (control plane) | Any label key accepted by the kubelet `--node-labels` flag (use your own domain) | Applies only to newly created or replaced nodes |
 | Annotations | `MachineDeployment.spec.template.metadata.annotations` (worker) or `KubeadmControlPlane.spec.machineTemplate.metadata.annotations` (control plane) | `node.cluster.x-k8s.io/*` (and subdomains) | Synced to existing `Node` objects without replacing them |
 | Taints | `MachineDeployment.spec.template.spec.taints` (worker) or `KubeadmControlPlane.spec.machineTemplate.taints` (control plane) | Any valid Kubernetes taint | Synced to existing `Node` objects without replacing them |
 
@@ -73,7 +73,7 @@ Use this procedure to add, update, or remove supported labels, annotations, or t
    }'
    ```
 
-   Replace `<machine-deployment-name>` with the `MachineDeployment` name from step 1, `<role>` with the role name, and `<key>` and `<value>` with the annotation key and value. Omit either `labels` or `annotations` if you do not need it. To remove a label or annotation, set its value to `null`.
+   Replace `<machine-deployment-name>` with the `MachineDeployment` name from step 1, `<role>` with the role name (for example, `infra` for `node-role.kubernetes.io/infra`), and `<key>` and `<value>` with the annotation key and value. Omit either `labels` or `annotations` if you do not need it. To remove a label or annotation, set its value to `null`.
 
    Because `spec.template.spec.taints` is a list, a merge patch replaces the entire list. Inspect existing taints first, and include every taint you want to keep in the patch:
 
@@ -132,7 +132,7 @@ Use this procedure to add, update, or remove supported labels, annotations, or t
 
 To apply a distinct set of labels, annotations, or taints to only part of a cluster's worker nodes, place those nodes in a dedicated `MachineDeployment`.
 
-- **Adding a new group of nodes**: Create a new worker node group with the required `replicas`, and declare the group's labels, annotations, and taints on its `MachineDeployment` (and `KubeadmConfigTemplate` if custom label prefixes are required).
+- **Adding a new group of nodes**: Create a new worker node group with the required `replicas`, and declare the group's labels, annotations, and taints on its `MachineDeployment` (and initial `KubeadmConfigTemplate` before the first `ac apply`, if custom label prefixes are required).
 - **Splitting an existing worker node pool**: Create a new worker node group with the target configuration and desired `replicas`, then remove the same number of nodes from the original `MachineDeployment`.
 
 :::note
@@ -152,7 +152,19 @@ Use the node management page for your infrastructure provider:
 
 Use this procedure only when a label key is outside `node-role.kubernetes.io/*`, `node-restriction.kubernetes.io/*`, and `node.cluster.x-k8s.io/*`.
 
-Modifying an existing `KubeadmConfigTemplate` in place affects only newly created machines. To apply the change to existing worker nodes, create a new `KubeadmConfigTemplate` and point the `MachineDeployment` to it to trigger a rolling replacement.
+Use your own domain for custom labels. The kubelet `--node-labels` flag restricts `kubernetes.io`, `k8s.io`, and their subdomains to an allowlist; a key outside that allowlist (for example, `example.kubernetes.io/custom=true`) prevents the kubelet from starting on replacement nodes and blocks the rollout.
+
+:::warning
+Rolling out a bootstrap label drains workloads and recreates virtual machines (Huawei DCS, Huawei Cloud Stack, VMware vSphere) or reinstalls physical hosts (Bare Metal). Before you start:
+
+- Confirm the cluster has enough spare capacity and a healthy control plane.
+- Check [which data survives node replacement](../../../workload_clusters/alauda_os/index.mdx#nodes-are-replaced).
+- For a worker node pool, confirm the `MachineDeployment` is not paused and uses `spec.strategy.type: RollingUpdate`. With `OnDelete`, changing the template reference leaves existing `Machine` objects in place and automatic rollout does not start.
+:::
+
+### Worker Node Pool
+
+Modifying an existing `KubeadmConfigTemplate` in place does not update existing machines, and can affect other pools that share the template. Create a new `KubeadmConfigTemplate` and point only the target `MachineDeployment` to it to isolate the change and preserve the previous template for rollback.
 
 1. Switch to the `global` cluster, find the pool's current `KubeadmConfigTemplate`, and export it:
 
@@ -187,8 +199,6 @@ Modifying an existing `KubeadmConfigTemplate` in place affects only newly create
    For Kubernetes 1.35 or later, verify that the exported template includes the [required kubelet patch settings](../../../upgrade/pre-upgrade.mdx#kubernetes-1-35-kubelet-patch). For provider-specific template details, see `#updating-bootstrap-templates` on your provider page ([Bare Metal](./bare-metal.mdx#updating-bootstrap-templates), [Huawei DCS](./huawei-dcs.mdx#updating-bootstrap-templates), [Huawei Cloud Stack](./huawei-cloud-stack.mdx#updating-bootstrap-templates), or [VMware vSphere](./vmware-vsphere.mdx#updating-bootstrap-templates)).
    :::
 
-   For control plane nodes, set `node-labels` under both `spec.kubeadmConfigSpec.initConfiguration.nodeRegistration.kubeletExtraArgs` and `spec.kubeadmConfigSpec.joinConfiguration.nodeRegistration.kubeletExtraArgs` on the `KubeadmControlPlane`. Updating `KubeadmControlPlane` triggers a rolling replacement of control plane nodes.
-
 3. Apply the new template and point the `MachineDeployment` to it:
 
    ```bash
@@ -207,29 +217,63 @@ Modifying an existing `KubeadmConfigTemplate` in place affects only newly create
 
    All machines belonging to the pool reach the `Running` phase with new creation timestamps.
 
-4. Verify the label on the target cluster:
+4. Verify on the target cluster that the replacement nodes are `Ready` and carry the label:
 
    ```bash
    ac config use-cluster <cluster-name>
    ac get nodes --show-labels
    ```
 
-   Nodes from the updated pool display `<label-key>=<label-value>`.
+   A `Machine` can reach `Running` before its `Node` becomes `Ready`. Wait until every replacement node shows `Ready` and displays `<label-key>=<label-value>`.
 
-:::info
-**Alternative: edit the existing template in place**
+### Control Plane Pool
 
-If you only need a small change such as `node-labels` and do not need to keep the previous template for rollback, you can edit the existing `KubeadmConfigTemplate` in place and start a rolling replacement on the `global` cluster:
+Writing `node-labels` on a `KubeadmControlPlane` replaces the entire comma-separated string. Read the existing value separately in `initConfiguration` and `joinConfiguration`, and preserve every existing label (for example, `kube-ovn/role=master`). Dropping `kube-ovn/role=master` where present can prevent `ovn-central` from scheduling on replacement control plane nodes.
 
-```bash
-ac config use-cluster global
-ac -n cpaas-system patch machinedeployment <machine-deployment-name> \
-  --type=merge \
-  -p "{\"spec\":{\"rolloutAfter\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}"
-```
+1. Switch to the `global` cluster, find the `KubeadmControlPlane` name, and read both existing `node-labels` values:
 
-Editing a template in place overwrites the previous configuration and causes old and new nodes to reference the same template name until the rollout finishes.
-:::
+   ```bash
+   ac config use-cluster global
+   ac -n cpaas-system get kubeadmcontrolplane -l cluster.x-k8s.io/cluster-name=<cluster-name>
+   ac -n cpaas-system get kubeadmcontrolplane <kcp-name> \
+     -o jsonpath='init={.spec.kubeadmConfigSpec.initConfiguration.nodeRegistration.kubeletExtraArgs.node-labels}{"\n"}join={.spec.kubeadmConfigSpec.joinConfiguration.nodeRegistration.kubeletExtraArgs.node-labels}{"\n"}'
+   ```
+
+   Replace `<cluster-name>` with the target cluster name and `<kcp-name>` with the printed `KubeadmControlPlane` name.
+
+2. Append the new `<label-key>=<label-value>` pair to each existing comma-separated string (for example, keep `kube-ovn/role=master` as `kube-ovn/role=master,example.com/team=platform`) and patch the `KubeadmControlPlane`:
+
+   ```bash
+   ac -n cpaas-system patch kubeadmcontrolplane <kcp-name> --type=merge -p '{
+     "spec": {
+       "kubeadmConfigSpec": {
+         "initConfiguration": {
+           "nodeRegistration": {
+             "kubeletExtraArgs": {
+               "node-labels": "<existing-init-labels>,<label-key>=<label-value>"
+             }
+           }
+         },
+         "joinConfiguration": {
+           "nodeRegistration": {
+             "kubeletExtraArgs": {
+               "node-labels": "<existing-join-labels>,<label-key>=<label-value>"
+             }
+           }
+         }
+       }
+     }
+   }'
+   ```
+
+   If either `init` or `join` printed empty in step 1, set only `<label-key>=<label-value>` for that field. Updating `KubeadmControlPlane` triggers a rolling replacement of control plane nodes automatically; do not run the worker `MachineDeployment` patch.
+
+3. Wait until the rolling replacement finishes, then verify on the target cluster that the replacement control plane nodes are `Ready` and carry the preserved and new labels:
+
+   ```bash
+   ac config use-cluster <cluster-name>
+   ac get nodes --show-labels
+   ```
 
 ## Next Steps
 
