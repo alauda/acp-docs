@@ -118,7 +118,7 @@ Manage RBAC policy with project or namespace
 ac adm policy add-project-role-to-user project-admin-system alice --project my-project
 
 # Assign a user to the namespace role in a cluster namespace in project
-ac adm policy add-namespace-role-to-user namespace-developer-system alice --namespace my-namespace --project my-project --cluster business-1
+ac adm policy add-namespace-role-to-user namespace-developer-system alice --namespace my-namespace --project my-project --cluster workload-1
 
 # add kubernetes cluster role  view  to user alice
 ac adm policy add-cluster-role-to-user view alice
@@ -147,7 +147,7 @@ Assign a platform role to a user in a special cluster namespace in project
 
 ```bash
 # Assign the namespace-developer-system role to user alice in project my-project
-ac adm policy add-namespace-role-to-user namespace-developer-system alice --namespace my-namespace --project my-project --cluster business-1
+ac adm policy add-namespace-role-to-user namespace-developer-system alice --namespace my-namespace --project my-project --cluster workload-1
 ```
 
 ## ac adm policy add-project-role-to-user
@@ -273,4 +273,73 @@ ac adm upgrade status --cluster=workload-a
 
 # Review the full controller-reported details
 ac adm upgrade status --verbose
+```
+
+## ac adm registry
+
+Manage the internal image registry
+
+## ac adm registry gc
+
+Run image registry garbage collection
+
+Confirmed garbage collection permanently removes unreferenced blobs. Before using `--confirm`, verify
+the target cluster and Registry Pod, enable read-only mode, and stop concurrent writes.
+
+### Example usage
+
+```bash
+# Preview registry garbage collection
+ac adm registry gc
+
+# Run registry garbage collection
+ac adm registry gc --confirm
+```
+
+## ac adm registry migrate
+
+Collect a read-only legacy Registry report for Technical Support
+
+These commands require only local file access. They do not migrate images, modify Registry storage,
+or write to the Image API. Mount the legacy Registry filesystem read-only before collecting the
+report, then send the JSON file to Technical Support for the migration plan.
+
+### Example usage
+
+```bash
+# Collect a report from a read-only mount of a legacy Distribution v2 filesystem
+ac adm registry migrate metadata \
+--root=/var/lib/registry \
+--report-file=/var/tmp/legacy-registry-scan.json
+
+# Render a previously saved report
+ac adm registry migrate report \
+--report-file=/var/tmp/legacy-registry-scan.json \
+--output=table
+```
+
+## ac adm registry migrate metadata
+
+Collect a legacy Registry report without changing storage or the cluster
+
+### Example usage
+
+```bash
+# Collect a report from a read-only mount of a legacy Distribution v2 filesystem
+ac adm registry migrate metadata \
+--root=/var/lib/registry \
+--report-file=/var/tmp/legacy-registry-scan.json
+```
+
+## ac adm registry migrate report
+
+Render a previously saved legacy Registry report
+
+### Example usage
+
+```bash
+# Render a previously saved report
+ac adm registry migrate report \
+--report-file=/var/tmp/legacy-registry-scan.json \
+--output=table
 ```

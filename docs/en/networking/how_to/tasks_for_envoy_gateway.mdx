@@ -106,6 +106,81 @@ The `.spec.tls` field in `ClientTrafficPolicy` is [clienttlssettings](https://ga
 If you need to customize cipher suites in addition to the minimum TLS version, refer to the same upstream task and API
 reference.
 
+### How To Configure Post-Quantum Hybrid Key Exchange \{#pqc_hybrid_key_exchange}
+
+Envoy Gateway enables TLS 1.3 hybrid key exchange with `X25519MLKEM768` by default. Its default curve list includes
+`X25519MLKEM768` together with `X25519` and `P-256`, so a client that offers `X25519MLKEM768` negotiates post-quantum
+key exchange without any configuration, while legacy clients continue to use classical curves. The default protocol
+range also allows TLS 1.2 clients to connect with classical curves. Post-quantum certificate and signature algorithms,
+such as ML-DSA, are not part of this release.
+
+No `ClientTrafficPolicy` is required to enable post-quantum hybrid key exchange. Configure `.spec.tls` in a
+`ClientTrafficPolicy` only when you need to restrict the supported groups or explicitly enforce TLS 1.3. The
+`tls.ecdhCurves` field replaces the default list when specified, and applies to client-facing TLS termination on the
+targeted Gateway listeners. It does not configure TLS passthrough or upstream connections to backends.
+
+To explicitly prefer post-quantum key exchange while keeping legacy compatibility, you can pin the mixed list:
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: pqc-preferred
+  namespace: default
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: eg
+  tls:
+    ecdhCurves:
+    - X25519MLKEM768
+    - X25519
+    - P-256
+```
+
+Keep `X25519` and `P-256` in `tls.ecdhCurves` when legacy clients must remain able to connect, and omit
+`tls.minVersion` so TLS 1.2 clients can continue to use classical curves. To allow only TLS 1.3 while still permitting
+classical curves, set `tls.minVersion: "1.3"` without restricting `tls.ecdhCurves`.
+
+**Require post-quantum-only key exchange** (use only when all clients are controlled and support `X25519MLKEM768`):
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: pqc-only
+  namespace: default
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: eg
+  tls:
+    minVersion: "1.3"
+    ecdhCurves:
+    - X25519MLKEM768
+```
+
+When `tls.ecdhCurves` contains only `X25519MLKEM768`, clients that offer only `X25519` or `P-256` fail the handshake
+with TLS alert 40. TLS 1.2 clients also fail because `X25519MLKEM768` cannot be used with TLS 1.2; setting
+`tls.minVersion: "1.3"` makes the TLS 1.3-only requirement explicit. If a `ClientTrafficPolicy` already targets the
+Gateway, update its `.spec.tls` fields instead of creating a second policy. Gateways that are not targeted by the
+policy keep their existing curve configuration.
+
+Verify the negotiated key exchange group with OpenSSL 3.5 or later:
+
+```bash
+# Post-quantum-capable client: expect "Negotiated TLS1.3 group: X25519MLKEM768"
+openssl s_client -connect <gateway-ip>:443 -servername example.com -tls1_3 -groups X25519MLKEM768 -brief
+
+# Legacy client: succeeds with the default or mixed curve list
+openssl s_client -connect <gateway-ip>:443 -servername example.com -tls1_3 -groups X25519 -brief
+```
+
+To roll back a restriction, delete the `ClientTrafficPolicy` or remove the `tls.ecdhCurves` and `tls.minVersion`
+fields. The Gateway returns to the default curve list and protocol range.
+
 ### How To Specify NodePort When Using NodePort Service \{#specify_nodeport}
 
 When using a NodePort service, Kubernetes assigns a NodePort value to each service port. When accessing the service through a node IP, use the assigned
@@ -189,6 +264,41 @@ spec:
 - Make sure MetalLB is properly installed and configured before specifying VIPs
 - For MetalLB configuration, see [Configure MetalLB](../functions/configure_metallb.mdx#configure_ip_pool)
 :::
+
+### Enable Envoy Gateway access logs and collect them as product logs \{#collect_envoy_gateway_access_logs}
+
+Envoy emits HTTP access logs as JSON to stdout by default. If access logs are missing, check whether `telemetry.accessLog.disable` is set to `true` in the effective `EnvoyProxy` settings.
+
+Enable **Platform** in **Alauda Container Platform Log Collector** for the cluster running the gateway Pods. See <ExternalSiteLink name="logs" href="/install/#3-install-log-collector" children="Install Log Collector" />.
+
+Run `kubectl get envoygatewayctl -A` and replace the namespace and instance name in this command. The patch sets the **Product** and **Component** values for the controller and proxy Pods separately. Use the label values that match your deployment. If `app.cpaas.io/name` is absent or empty, the collector uses the Pod's `service_name` label for **Component**.
+
+```bash
+kubectl -n '<namespace>' patch envoygatewayctl '<instance-name>' --type=merge --patch '{
+  "spec": {
+    "deployment": {
+      "pod": {"labels": {"cpaas.io/product": "Platform-Core", "app.cpaas.io/name": "envoy-gateway"}}
+    },
+    "config": {
+      "envoyGateway": {
+        "envoyProxy": {
+          "provider": {
+            "kubernetes": {
+              "envoyDeployment": {
+                "pod": {"labels": {"cpaas.io/product": "Platform-Core", "app.cpaas.io/name": "envoy-proxy"}}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}'
+```
+
+If a Gateway or GatewayClass references an `EnvoyProxy` through `parametersRef`, check the referenced settings. The default `Replace` behavior can override the inline proxy labels and access-log settings. For custom access logs, include a `File` sink targeting `/dev/stdout` for ACP collection.
+
+After the rollout, check the labels on the controller and proxy Pods. Send an HTTP request with a unique marker such as `?log-check=envoy-12345` and confirm it appears in the proxy container logs. In **Operations Center** > **Logs** > **Log Query Analysis**, select **Product Logs**, the storage cluster, and the time range. With these example labels, filter by **Product** = `Platform-Core` and use **Component** = `envoy-gateway` for controller logs or `envoy-proxy` for access logs.
 
 ### How To Add Pod Annotations In Envoy Gateway \{#add_pod_annotation_in_envoy_gateway}
 
@@ -287,7 +397,7 @@ kubectl patch envoygatewayctl $NAME -n $NS --type='merge' -p '
 }'
 ```
 
-### How To Set NodeSelector And Tolerations For `envoy-proxy`
+### How To Set NodeSelector And Tolerations For `envoy-proxy` \{#envoy_proxy_scheduling}
 
 Update the `EnvoyProxy` resource.
 
@@ -317,7 +427,7 @@ kubectl patch envoyproxy $NAME -n $NS --type='merge' -p '
   }
 }'
 ```
-### How To Use `hostNetwork` In `envoy-proxy`
+### How To Use `hostNetwork` In `envoy-proxy` \{#envoy_proxy_hostnetwork}
 
 Using `hostNetwork: true` allows the Envoy proxy pods to use the host network namespace directly. This can be useful for:
 - achieving better network performance

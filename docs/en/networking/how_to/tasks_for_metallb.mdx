@@ -1,0 +1,278 @@
+---
+weight: 12
+---
+
+# Tasks for MetalLB
+
+## Overview
+
+This document describes advanced tasks for MetalLB BGP mode. Complete the basic
+MetalLB installation and create an `IPAddressPool`, `BGPPeer`, and
+`BGPAdvertisement` before using these tasks. For the basic configuration, see
+[Configure MetalLB](../functions/configure_metallb.mdx).
+
+The examples use the CRD versions delivered by the ACP 4.6 MetalLB bundle:
+`metallb.io/v1beta2` for `BGPPeer` and `metallb.io/v1beta1` for
+`BGPAdvertisement`.
+
+## Configure a password for a BGPPeer \{#configure_bgppeer_password}
+
+MetalLB supports TCP MD5 authentication for a BGP session. Store the password
+in a Kubernetes Secret and reference it from `BGPPeer.spec.passwordSecret`:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: bgp-peer-auth
+  namespace: metallb-system
+type: kubernetes.io/basic-auth
+stringData:
+  password: "<BGP_PASSWORD>"
+---
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: router-a
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64512
+  peerAddress: 192.0.2.1
+  peerPort: 179
+  passwordSecret:
+    name: bgp-peer-auth
+```
+
+The Secret must have type `kubernetes.io/basic-auth`, be in the same namespace
+as MetalLB, and contain the password under the `password` key. The
+`password` and `passwordSecret` fields are mutually exclusive. Do not put a
+production password directly in a manifest committed to source control.
+
+After applying the resources, check the Speaker logs and the peer router for an
+established session. If the Secret is missing, has the wrong type, or does not
+contain the `password` key, MetalLB cannot build the peer configuration.
+
+**Community references:**
+
+- [MetalLB API reference: BGPPeerSpec](https://metallb.io/apis/#bgppeerspec)
+- [MetalLB configuration: BGP](https://metallb.io/configuration/#bgp-configuration)
+
+## Choose full mesh or route reflector topology \{#choose_bgp_topology}
+
+Create one `BGPPeer` for each external router that MetalLB must connect to.
+MetalLB does not provide a route-reflector CRD. A route reflector is configured
+on the external BGP routers; on the MetalLB side, configure the reflector
+addresses as ordinary `BGPPeer` resources.
+
+### Full mesh
+
+In a small iBGP deployment, each MetalLB speaker can peer with each BGP router.
+Use the same `myASN` and `peerASN` when the session is iBGP, and create one
+`BGPPeer` for each router:
+
+```yaml
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: router-a
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64512
+  peerAddress: 192.0.2.1
+  nodeSelectors:
+    - matchLabels:
+        metallb-bgp: "true"
+---
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: router-b
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64512
+  peerAddress: 192.0.2.2
+  nodeSelectors:
+    - matchLabels:
+        metallb-bgp: "true"
+```
+
+For eBGP, set `peerASN` to the router's AS number. Set `ebgpMultiHop: true`
+only when the peer is not directly connected and the FRR-based mode and router
+configuration support the required multi-hop session.
+
+### Route reflector
+
+An iBGP full mesh becomes difficult to scale as the number of speakers grows.
+With route reflection, configure the external routers as route reflectors and
+configure each MetalLB speaker as a route-reflector client on those routers.
+Use two or more independent reflectors when the routing design requires
+redundancy. MetalLB still needs a `BGPPeer` for every reflector to which a
+speaker should connect:
+
+```yaml
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: rr-a
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64512
+  peerAddress: 192.0.2.11
+  nodeSelectors:
+    - matchLabels:
+        metallb-bgp: "true"
+---
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: rr-b
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64512
+  peerAddress: 192.0.2.12
+  nodeSelectors:
+    - matchLabels:
+        metallb-bgp: "true"
+```
+
+The route-reflector-client relationship, cluster ID, route policy, and loop
+prevention are configured on the external routers. They are not represented by
+a MetalLB `BGPPeer` field. If a pool should be advertised only to selected
+reflectors, list their `BGPPeer` names in `BGPAdvertisement.spec.peers`.
+
+**Community references:**
+
+- [MetalLB configuration: BGP](https://metallb.io/configuration/#bgp-configuration)
+- [MetalLB advanced BGP configuration](https://metallb.io/configuration/_advanced_bgp_configuration/)
+- [FRR: Route Reflector](https://docs.frrouting.org/en/latest/bgp.html#route-reflector)
+
+## Understand node selectors in BGP mode \{#understand_bgp_node_selectors}
+
+The selectors below operate at different layers. A selector that schedules a
+Speaker does not by itself select a BGP peer or a BGP next hop.
+
+| Field | Purpose | Scope |
+| --- | --- | --- |
+| `MetalLB.spec.nodeSelector` | Schedules the MetalLB Speaker DaemonSet on matching nodes. | Speaker placement |
+| `MetalLB.spec.controllerNodeSelector` | Schedules the MetalLB Controller Deployment on matching nodes. | Controller placement |
+| `BGPPeer.spec.nodeSelectors` | Establishes the named BGP session only on matching Speaker nodes. An empty list allows the peer on every Speaker node. | BGP session |
+| `BGPAdvertisement.spec.nodeSelectors` | Restricts which nodes can announce the selected pool's service IPs as BGP next hops. An empty list allows all eligible nodes. | Route announcement |
+| `BGPAdvertisement.spec.peers` | Restricts the selected pool's announcements to the named `BGPPeer` objects. | BGP announcement target |
+| `L2Advertisement.spec.nodeSelectors` | Restricts Layer 2 announcements. | L2 only |
+
+`BGPPeer.spec.nodeSelectors` and `BGPAdvertisement.spec.nodeSelectors` are
+independent. A node must have a usable Speaker and BGP session, and it must be
+eligible for the advertisement, before it can announce a service IP. Labels in
+the examples must already exist on the Kubernetes Nodes.
+
+For example, the following advertisement uses only the labeled nodes as next
+hops and sends the routes only to `router-a` and `router-b`:
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: BGPAdvertisement
+metadata:
+  name: production
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - production-pool
+  peers:
+    - router-a
+    - router-b
+  nodeSelectors:
+    - matchLabels:
+        metallb-bgp: "true"
+```
+
+When using `externalTrafficPolicy: Local`, include only nodes that can receive
+the service traffic locally in the advertisement's next-hop set. Otherwise,
+the selected next hop might not have a local endpoint.
+
+**Community references:**
+
+- [MetalLB advanced BGP configuration: limiting peers to nodes](https://metallb.io/configuration/_advanced_bgp_configuration/#limiting-peers-to-certain-nodes)
+- [MetalLB advanced BGP configuration: limiting announcement nodes](https://metallb.io/configuration/_advanced_bgp_configuration/#announcing-the-service-from-a-subset-of-nodes)
+- [MetalLB advanced BGP configuration: limiting announcement peers](https://metallb.io/configuration/_advanced_bgp_configuration/#announcing-the-service-to-a-subset-of-peers)
+
+## Configure BGP high availability \{#configure_bgp_high_availability}
+
+Use independent BGP routers or route reflectors so that a single router
+failure does not remove every path from the cluster. Configure one
+`BGPPeer` for each router and make sure the Speaker nodes that should announce a
+pool can establish the required sessions. If an address pool must be sent over
+all redundant paths, leave `BGPAdvertisement.spec.peers` empty; if different
+pools use different exits, set `peers` explicitly for each advertisement.
+
+For a route-reflector design, use at least two independent reflectors when the
+network can support them. Configure the MetalLB speakers as clients of both
+reflectors on the router side, then configure both reflector addresses as
+`BGPPeer` objects in MetalLB. This removes the single-reflector failure point;
+the reflector cluster, route policy, and failure detection remain outside
+MetalLB.
+
+For faster neighbor failure detection, configure a `BFDProfile` and reference
+it from the corresponding `BGPPeer`. BFD support depends on the FRR-based mode,
+the peer router, and the network path. For control-plane restarts, consider
+`enableGracefulRestart: true`; this field is immutable after the peer is
+created and its behavior with BFD is implementation-specific.
+
+Use a stable, unique `routerID` when the network design requires an explicit
+router ID. Set `sourceAddress` only when the node has multiple possible source
+addresses, and use a per-node `BGPPeer` selector when the source address is
+node-specific.
+
+Example BFD and graceful restart settings:
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: BFDProfile
+metadata:
+  name: fast-failover
+  namespace: metallb-system
+spec:
+  receiveInterval: 300
+  transmitInterval: 300
+  detectMultiplier: 3
+---
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: rr-a
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64512
+  peerAddress: 192.0.2.11
+  bfdProfile: fast-failover
+  enableGracefulRestart: true
+```
+
+Test the design by stopping one BGP router or reflector, checking that routes
+remain available through the other peer, then restoring the failed peer and
+checking route convergence. Repeat the test with a Speaker node failure.
+
+**Community references:**
+
+- [MetalLB configuration: BFD](https://metallb.io/configuration/#enabling-bfd-support-for-bgp-sessions)
+- [MetalLB advanced BGP configuration: graceful restart](https://metallb.io/configuration/_advanced_bgp_configuration/#graceful-restart)
+- [MetalLB API reference: BGPPeerSpec](https://metallb.io/apis/#bgppeerspec)
+- [FRR: Route Reflector](https://docs.frrouting.org/en/latest/bgp.html#route-reflector)
+
+## Verify a BGP configuration
+
+```bash
+kubectl -n metallb-system get bgppeers,bgpadvertisements
+kubectl -n metallb-system describe bgppeer <peer-name>
+kubectl -n metallb-system get pods -l component=speaker
+kubectl -n metallb-system logs <speaker-pod> -c frr
+```
+
+MetalLB configuration is assembled from multiple resources. If a configuration
+is rejected, inspect the controller and Speaker logs and the peer router's BGP
+state instead of assuming that an applied resource is active.

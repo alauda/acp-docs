@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { promises as fs } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -9,20 +9,20 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const projectRoot = dirname(__dirname);
 
-const AC_REPO_URL = 'git@gitlab-ce.alauda.cn:alauda/ac.git';
+const AC_REPO_URL = 'git@code.alauda.io:acp/ac.git';
 const TEMP_DIR = join(projectRoot, 'local', 'temp-ac-clone');
 const AC_MANUAL_SOURCE = join(TEMP_DIR, 'manual');
 const AC_DOCS_TARGET = join(projectRoot, 'docs', 'en', 'ui', 'cli_tools', 'ac');
 
 async function checkGitAvailable() {
   try {
-    execSync('git --version', { stdio: 'ignore' });
+    execFileSync('git', ['--version'], { stdio: 'ignore' });
   } catch (error) {
     throw new Error('Git is not available. Please install git first.');
   }
 }
 
-async function cloneACRepo(branch = 'release-1.0') {
+async function cloneACRepo(branch = 'main') {
   console.log(`Cloning AC repository from ${AC_REPO_URL} (branch: ${branch})...`);
   
   // Ensure local directory exists
@@ -41,7 +41,7 @@ async function cloneACRepo(branch = 'release-1.0') {
   }
 
   try {
-    execSync(`git clone --depth=1 --branch=${branch} ${AC_REPO_URL} ${TEMP_DIR}`, {
+    execFileSync('git', ['clone', '--depth=1', '--branch', branch, '--', AC_REPO_URL, TEMP_DIR], {
       stdio: 'inherit',
       timeout: 60000 // 60 second timeout
     });
@@ -49,7 +49,7 @@ async function cloneACRepo(branch = 'release-1.0') {
   } catch (error) {
     if (error.message.includes('Authentication failed')) {
       throw new Error(`Authentication failed for ${AC_REPO_URL}. Please ensure you have access to the repository and your git credentials are configured properly.`);
-    } else if (error.message.includes('timeout')) {
+    } else if (error.code === 'ETIMEDOUT') {
       throw new Error(`Git clone operation timed out. Please check your network connection and try again.`);
     } else {
       throw new Error(`Failed to clone repository: ${error.message}`);
@@ -163,7 +163,7 @@ async function cleanup() {
 }
 
 async function main() {
-  const branch = process.argv[2] || 'release-1.0';
+  const branch = process.argv[2] || 'main';
   
   try {
     console.log('Starting AC manual update process...');
