@@ -1,0 +1,114 @@
+---
+weight: 22
+title: Creating a Custom MachineConfigPool
+queries:
+  - create custom machineconfigpool
+  - custom mcp alauda os
+  - machineconfigpool nodeSelector
+  - delete custom machineconfigpool
+---
+
+# Creating a Custom MachineConfigPool
+
+Create a custom `MachineConfigPool` when a group of worker nodes needs OS-level configuration (`MachineConfig` objects) separate from the default `worker` pool.
+
+## Rules and Limits
+
+- Applies only to clusters whose nodes run Alauda OS.
+- Custom `MachineConfigPool` resources are supported only for worker nodes. Ensure that `spec.nodeSelector` does not match any control plane nodes. Control plane nodes must remain in the built-in `master` pool.
+- Every custom pool automatically includes all `MachineConfig` objects labeled `machineconfiguration.alauda.io/role: worker`. When rendering the pool configuration, the controller sorts the `worker` configs alphabetically and applies them first, then sorts the custom pool's own matching configs alphabetically and layers them on top. Do not add `worker` to the custom pool's `spec.machineConfigSelector`.
+- A worker node can match at most one custom `MachineConfigPool`. If a node matches multiple custom pools, Machine Configuration reports an error and skips updates for that node.
+- Specify non-empty `spec.nodeSelector` and `spec.machineConfigSelector` values. An explicit empty selector (`{}`) can prevent the pool from reconciling even if `ac apply` succeeds.
+- Do not add role labels directly to `Node` objects to place them in a custom pool. Declare the label on the node pool's `MachineDeployment` template instead so it persists across node replacement; see [Configure Node Labels, Annotations, and Taints](../nodes/alauda_os/node-labels-and-taints.mdx).
+
+## Prerequisites
+
+- Machine Configuration is running on the target cluster; see [Verify Machine Configuration Is Running](./overview.mdx#verify-machine-configuration-is-running).
+- A worker node pool (`MachineDeployment`) exists with a role label such as `node-role.kubernetes.io/<role>: ""` that identifies the target nodes; see [Configure Node Labels, Annotations, and Taints](../nodes/alauda_os/node-labels-and-taints.mdx).
+
+## Procedure
+
+1. Switch to the target cluster and create a `MachineConfigPool` manifest that selects the custom pool's `MachineConfig` objects and target nodes:
+
+   ```yaml title="custom-mcp.yaml"
+   apiVersion: machineconfiguration.alauda.io/v1alpha1
+   kind: MachineConfigPool
+   metadata:
+     name: <pool-name>
+   spec:
+     machineConfigSelector:
+       matchLabels:
+         machineconfiguration.alauda.io/role: <pool-name>
+     nodeSelector:
+       matchLabels:
+         node-role.kubernetes.io/<role>: ""
+   ```
+
+   Replace `<pool-name>` with the name of the custom pool (excluding `master` and `worker`). Replace `<role>` with the role name, for example, `infra` for `node-role.kubernetes.io/infra`.
+
+   `spec.maxUnavailable` defaults to `1` (one node updates at a time).
+
+2. Apply the `MachineConfigPool` on the target cluster:
+
+   ```bash
+   ac config use-cluster <cluster-name>
+   ac apply -f custom-mcp.yaml
+   ```
+
+   Replace `<cluster-name>` with the target cluster name.
+
+3. (Optional) Create a `MachineConfig` that targets the custom pool by setting `metadata.labels["machineconfiguration.alauda.io/role"]` to `<pool-name>`. See [Managing Node Configuration](./managing.mdx) for file, systemd unit, and SSH key examples.
+
+   Moving a node into a custom pool whose rendered configuration has no file, unit, or SSH key differences from its current configuration does not trigger a drain or reboot. When a `MachineConfig` introduces changes, disruption actions follow [Node Disruption Policies](./node_disruption.mdx).
+
+## Verify
+
+1. Check that the custom pool exists and finishes updating:
+
+   ```bash
+   ac get machineconfigpool
+   ```
+
+   The new pool `<pool-name>` appears with `UPDATED=True`, `UPDATING=False`, `DEGRADED=False`, and `MACHINECOUNT` matching the number of nodes in the targeted worker node pool.
+
+2. Check the configuration state of the nodes:
+
+   ```bash
+   ac get node -o custom-columns=NODE:.metadata.name,DESIRED:.metadata.annotations."machineconfiguration\.alauda\.io/desiredConfig",CURRENT:.metadata.annotations."machineconfiguration\.alauda\.io/currentConfig",STATE:.metadata.annotations."machineconfiguration\.alauda\.io/state"
+   ```
+
+   Nodes in the custom pool show `DESIRED` and `CURRENT` set to `rendered-<pool-name>-<hash>` and `STATE` set to `Done`.
+
+## Delete a Custom MachineConfigPool
+
+The built-in `master` and `worker` pools cannot be deleted. A custom pool cannot be deleted while any matching node still references the pool's rendered configuration in `machineconfiguration.alauda.io/currentConfig` or `machineconfiguration.alauda.io/desiredConfig`.
+
+1. On the `global` cluster, either remove the selector label from the associated `MachineDeployment` template (to keep the nodes) or delete the worker node group:
+
+   ```bash
+   ac config use-cluster global
+   ac -n cpaas-system patch machinedeployment <machine-deployment-name> \
+     --type=merge \
+     -p='{"spec":{"template":{"metadata":{"labels":{"node-role.kubernetes.io/<role>":null}}}}}'
+   ```
+
+   Replace `<machine-deployment-name>` with the `MachineDeployment` name, and `<role>` with the role name (for example, `infra` for `node-role.kubernetes.io/infra`).
+
+2. Switch to the target cluster and wait until the previous pool nodes finish leaving the custom pool:
+
+   - **If you kept the nodes**: removing the label moves them back to the `worker` pool, which can revert pool-specific settings and trigger a drain or reboot under [Node Disruption Policies](./node_disruption.mdx). Run the following command and wait until every node previously in `<pool-name>` shows `DESIRED` and `CURRENT` set to `rendered-worker-<hash>` and `STATE` set to `Done`:
+
+     ```bash
+     ac config use-cluster <cluster-name>
+     ac get node -o custom-columns=NODE:.metadata.name,DESIRED:.metadata.annotations."machineconfiguration\.alauda\.io/desiredConfig",CURRENT:.metadata.annotations."machineconfiguration\.alauda\.io/currentConfig",STATE:.metadata.annotations."machineconfiguration\.alauda\.io/state"
+     ```
+
+   - **If you deleted the worker node group**: wait until those `Node` objects disappear from `ac get nodes` (they will not transition to `rendered-worker-<hash>`).
+
+3. Delete the custom pool on the target cluster:
+
+   ```bash
+   ac delete machineconfigpool <pool-name>
+   ```
+
+   The pool is removed cleanly.
