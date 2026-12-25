@@ -481,24 +481,59 @@ kubectl patch envoyproxy $GATEWAY_NAME -n $GATEWAY_NS --type='json' -p='[
 ]'
 ```
 
-### Verify TCP and TLS connection capacity \{#verify-tcp-tls-connection-capacity}
+### Understand and troubleshoot TCP and TLS connection capacity \{#verify-tcp-tls-connection-capacity}
 
-In the ACP console, go to **Operations Center** > **Monitor** > **Dashboards**, open the
+The Envoy proxy limits the number of concurrent connections to each upstream cluster on each
+proxy replica. The default limit is 1,024 when `spec.circuitBreaker.maxConnections` is not set.
+This protects the proxy and the backend from resource exhaustion. It is a concurrency limit,
+not a request-rate limit: long-lived TCP and TLS connections can use the available capacity for
+a long time even when they carry few requests.
+
+#### What happens when the limit is reached
+
+When a proxy replica reaches the limit for an upstream cluster, new upstream connections cannot
+be established for that replica. Existing connections normally remain active, so long-lived
+connections can continue while new clients fail to connect or are reset. The exact client-visible
+result depends on the protocol and where the connection fails:
+
+- For `TCPRoute` and `TLSRoute`, the client may see a failed connection or a connection reset.
+  These Layer 4 routes do not return an HTTP status code.
+- For an HTTP request that depends on a new upstream connection, Envoy may return `503`. If
+  access logs are enabled, the `UO` response flag can indicate an upstream connection overflow.
+- The `envoy_cluster_upstream_cx_overflow` counter increases when Envoy rejects connections
+  because of the circuit-breaker limit.
+
+These symptoms can also have other causes. Confirm connection pressure by checking the active
+connection count and the overflow counter together. A single proxy replica can overflow while
+the total connection count across all replicas is still below the theoretical total, because the
+limit is per replica and per upstream cluster.
+
+#### Check connection pressure in the ACP dashboard
+
+This procedure assumes that the Envoy Gateway data plane dashboard is already installed. In the
+ACP console, go to **Operations Center** > **Monitor** > **Dashboards**, open the
 `container-platform` folder, and select **EnvoyGateway AdminSpace Data Panel Dashboard**. Select
-the Gateway namespace, Gateway, and **TCP/TLS Route** to compare connection metrics by proxy Pod.
-For dashboard installation requirements and instructions, see [How to Add Dashboards for
-EnvoyGateway](https://github.com/alauda/knowledge/blob/main/docs/en/solutions/How_to_add_Dashboard_for_EnvoyGateway.md).
-You can also query the metrics directly. Sustained
-`envoy_cluster_upstream_cx_active` near the configured limit together with a rising
-`envoy_cluster_upstream_cx_overflow` counter indicates connection pressure. When access logs
-are enabled, rejected connections can show the `UO` response flag. Use
-`increase(envoy_cluster_upstream_cx_overflow[5m])` to distinguish recent overflows from earlier ones.
+the Gateway namespace, Gateway, and **TCP/TLS Route**. In **Upstream Active Connections (Route)**,
+compare the active connections by proxy Pod and check whether one Pod is close to its configured
+limit. Compare the chart with the following metrics:
 
-To raise the per-replica limit, follow
-[Set the upstream connection limit for TCPRoute and TLSRoute](../functions/configure_gatewayapi_policy.mdx#set-upstream-connection-limit).
-After applying the policy, verify the value on an Envoy data plane Pod serving the route.
-Set `PROXY_NAMESPACE` and `PROXY_POD` to the namespace and name of that Pod, then
-port-forward the admin endpoint:
+```text
+envoy_cluster_upstream_cx_active
+envoy_cluster_upstream_cx_overflow
+increase(envoy_cluster_upstream_cx_overflow[5m])
+```
+
+An active connection count that remains close to the configured limit together with a rising
+overflow counter indicates connection pressure. Compare the values per proxy Pod rather than
+only using an aggregate across all replicas.
+
+For dashboard installation requirements and manual deployment instructions, see [How to Add
+Dashboards for EnvoyGateway](https://github.com/alauda/knowledge/blob/main/docs/en/solutions/How_to_add_Dashboard_for_EnvoyGateway.md).
+
+#### Confirm the effective limit on an Envoy Pod
+
+After identifying a proxy Pod serving the route, set `PROXY_NAMESPACE` and `PROXY_POD` to the
+namespace and name of that Pod, then port-forward the Envoy admin endpoint:
 
 ```bash
 kubectl -n "$PROXY_NAMESPACE" port-forward "pod/$PROXY_POD" 19000:19000
@@ -515,22 +550,42 @@ curl -fsS http://127.0.0.1:19000/config_dump |
 
 Find the cluster for your route and check its `max_connections` value. If the policy is
 accepted but the configured limit does not appear, check the installed Envoy Gateway version
-before relying on the higher limit. Repeat a representative connection test and verify
-that the active count can exceed the old limit without new overflows.
+before relying on the higher limit. Also check that the `BackendTrafficPolicy` reports
+`Accepted=True` for the intended Gateway or route. Repeat a representative connection test and
+verify that the active count can exceed the old limit without new overflows.
+
+#### Increase the connection limit
+
+To increase the per-replica limit, follow [Set the upstream connection limit for TCPRoute and
+TLSRoute](../functions/configure_gatewayapi_policy.mdx#set-upstream-connection-limit). Prefer a
+Gateway target when the same capacity should apply to the Gateway's TCP and TLS traffic. Use a
+route target when one route needs an independent limit.
 
 #### Scale out a Gateway exposed by a MetalLB Layer 2 VIP
 
 MetalLB Layer 2 advertises the VIP from one node at a time. The generated Envoy
-`LoadBalancer` Service determines which replicas can receive connections through that node.
+`LoadBalancer` Service and its `externalTrafficPolicy` determine which replicas can receive
+connections through that node. ACP uses `externalTrafficPolicy: Local` by default.
 
 - With `externalTrafficPolicy: Local`, the VIP node forwards traffic to Envoy Pods on that
-  node. Client source IPs are preserved. Replicas on other nodes provide failover capacity,
-  while the VIP's current connection capacity depends on the local Pods.
+  node and preserves the client source IP. Replicas on other nodes do not normally receive the
+  current VIP traffic. They provide failover capacity, but the VIP's current connection capacity
+  depends on the local Pods. As a result, adding replicas on other nodes may not increase the
+  active connection capacity of the current VIP path.
 - With `externalTrafficPolicy: Cluster`, the VIP node can forward new connections to ready
-  Envoy Pods on other nodes, making replicas on multiple nodes available behind one VIP. This
-  does not guarantee even distribution: per-replica load depends on traffic distribution and the
-  lifetime of existing connections. Cross-node forwarding can also change the source IP observed
-  by Envoy.
+  Envoy Pods on other nodes, making replicas on multiple nodes available behind one VIP. This is
+  the mode to evaluate when horizontal scaling must add capacity across nodes. It does not
+  remove the per-replica limit or guarantee even distribution: per-replica load depends on
+  traffic distribution and the lifetime of existing connections. Cross-node forwarding can also
+  change the source IP observed by Envoy.
+
+For example, three Envoy replicas with a limit of 1,024 each do not necessarily provide 3,072
+connections through a MetalLB L2 VIP. With `Local`, if the VIP is advertised from a node with
+only one local replica, that replica can reach 1,024 connections while the other two replicas
+remain underused. To use replicas on other nodes for the same VIP path, evaluate the source-IP
+trade-off and switch the generated service to `externalTrafficPolicy: Cluster`.
+
+Check the current policy before deciding whether to scale out:
 
 Set `spec.provider.kubernetes.envoyService.externalTrafficPolicy` to `Cluster` in the
 `EnvoyProxy` associated with the Gateway. Set `ENVOY_SERVICE` to the name of the generated
