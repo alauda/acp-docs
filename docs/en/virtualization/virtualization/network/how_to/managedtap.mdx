@@ -1,60 +1,162 @@
-# Configuring Virtual Machines to Use Network Binding Mode for IPv6 Support
+---
+weight: 20
+queries:
+  - How do I create a VM with Network Binding in the console or YAML?
+  - Which DHCP and IPv6 RA settings do Kube-OVN Overlay and Underlay subnets need?
+  - Why does my VM have an IPv6 address but no route?
+---
 
-The network binding mode is a plugin extension mechanism for virtual machine networking. By default, the platform uses a plugin called ManagedTap to enable IPv6 support for virtual machines. This plugin allows virtual machines to obtain IP addresses through the CNI's DHCP Server. Therefore, as long as the CNI's DHCP Server supports IPv6, virtual machines will also gain IPv6 capabilities.
+# Configure Network Binding for Virtual Machines
 
-Currently, we use Kube-OVN as the CNI. Since Kube-OVN's DHCP Server has full IPv6 support, virtual machines can achieve robust IPv6 functionality through the combination of ManagedTap and Kube-OVN.
+**Network Binding** connects a virtual machine's primary network interface to the Pod network through a managed TAP device. The guest requests the addresses assigned to that port from the network's DHCP service.
 
-## Prerequisites
+In ACP 4.6, selecting **Network Binding** on a new virtual machine (VM) or VM pool uses the `l2bridge` plugin. Kube-OVN **Overlay** and **Underlay** use the same binding. Choose the subnet based on where the VM needs to connect and how it will learn its routes.
 
-- ACP version must be v4.0.0 or higher.
-- Kube-OVN is used as the CNI, and the virtual machine subnet is configured as Underlay.
+## Check the target cluster
 
+As a platform administrator, check the console setting and the plugin registration separately.
 
-## Procedure
+1. Open [Feature Gates](/configure/platform_settings/feature_gates.mdx). Find the list for the target cluster and ensure `acp-vm-networkbinding` is enabled. A cluster can inherit the platform setting or override it. If **Network Binding** is missing, check the cluster override and the feature stage, then refresh the creation form.
+2. Using the target cluster's kubeconfig, check the plugins registered by the virtualization operator.
 
-<Steps>
+   ```bash
+   kubectl -n kubevirt get kubevirt kubevirt-kubevirt-hyperconverged \
+     -o jsonpath='{.spec.configuration.network.binding}{"\n"}'
+   ```
 
-### Add IPv6 Configuration to the Virtual Machine Subnet
+   Look for `l2bridge` with `domainAttachmentType: managedTap`. The console does not check the registration or fall back to another plugin. If the entry is missing, check the HyperConverged configuration and operator reconciliation before creating the VM. The operator can overwrite direct changes to the KubeVirt resource.
 
-    ```bash
-    kubectl edit subnet <subnet-name>
-    ```
+## Prepare the primary subnet
 
-    Add the following parameters under `spec`:
+In **Administrator** > **Networking** > **Container Network** > **Subnets**, select the target cluster. [Create or select a subnet](/networking/functions/configure_subnet.mdx) with the required address ranges and gateways. Use **Actions** > **Allocate Project** or **Allocate Namespace** to make it available to the VM's namespace. If several subnets are available to the namespace, use the YAML example below to select one explicitly.
 
-    ```yaml
+Inspect the existing subnet before changing it. Replace `vm-overlay` with its name.
+
+```bash
+kubectl get subnet.kubeovn.io vm-overlay -o yaml
+```
+
+Check `spec.cidrBlock` and `spec.gateway` for each address family. For Underlay, also check `spec.vlan` and `spec.logicalGateway`. A binding does not add an IPv6 prefix to an IPv4-only subnet.
+
+Open **Administrator** > **Clusters** > **Resources** and select the cluster. Find **Subnet** (`kubeovn.io`) and choose **⋮** > **Update**. In **YAML (Writable)**, update the fields shown for your topology and click **Update**. You can also run `kubectl edit subnet.kubeovn.io vm-overlay`. Preserve all other fields.
+
+**Before changing a shared subnet**, check how other workloads obtain their addresses. The examples use Kube-OVN subnet-wide DHCP. If the VM port already has its own DHCP options, you can keep subnet-wide DHCP disabled. Avoid competing DHCP servers on a VLAN. Keep the IP and MAC addresses assigned by Kube-OVN.
+
+### Overlay
+
+For a dual-stack Overlay subnet without a VLAN, use Kube-OVN DHCP for addresses and OVN router advertisements (RAs) for IPv6 routes. Leave Underlay-to-Overlay interconnection (U2O) disabled.
+
+```yaml
+spec:
+  enableDHCP: true
+  enableIPv6RA: true
+  u2oInterconnection: false
+```
+
+For IPv4 only, enable DHCP and leave IPv6 RA disabled. For IPv6 or dual stack, enable DHCPv6 and RA processing in the guest. A DHCPv6 lease alone does not supply a default route.
+
+### Underlay
+
+[Prepare the physical network](/networking/how_to/kube_ovn/kubeovn_underlay_py.mdx) on the nodes that can host the VM. Select **Underlay** as the **Transmit Mode**, select the VLAN, and use the network range and gateway assigned to that VLAN.
+
+For example, `vm-vlan` uses Kube-OVN DHCP for addresses and a **physical gateway** for IPv6 RAs. After checking the VLAN's DHCP configuration with the network administrator, use these settings on `vm-vlan`.
+
+```yaml
+spec:
+  logicalGateway: false
+  enableDHCP: true
+  enableIPv6RA: false
+  u2oInterconnection: false
+```
+
+With this topology, OVN has no logical router port on the subnet. Setting `enableIPv6RA: true` alone has no effect. If the physical router sends none, explicitly enable DHCPv6 in the guest and configure the on-link prefix and any required gateway routes. A guest with a `/128` lease can lack a route even to a peer on the same VLAN.
+
+On Linux, check `ip -6 route` first. If both routes are missing, test the following temporary routes with your interface, VLAN prefix and physical gateway. Save working routes in the guest’s network configuration.
+
+```bash
+sudo ip -6 route add 2001:db8:1::/64 dev enp1s0
+sudo ip -6 route add default via 2001:db8:1::1 dev enp1s0
+```
+
+Use the settings below only when the subnet uses the corresponding routing design.
+
+| Underlay routing design | Subnet settings for IPv6 routes from OVN |
+| --- | --- |
+| Physical gateway with planned [Underlay-to-Overlay interconnection](/networking/how_to/kube_ovn/underlay_overlay_st.mdx) | Use a VLAN subnet in the default VPC with an available address in each family. Set `logicalGateway: false`, `u2oInterconnection: true` and `enableIPv6RA: true`. Check `status.u2oInterconnectionIP` and `status.u2oInterconnectionMAC` before testing. |
+| OVN logical gateway | Use `logicalGateway: true` and `enableIPv6RA: true`. Keep `u2oInterconnection: false` because a logical gateway and U2O are mutually exclusive. |
+
+U2O changes routing for workloads on the subnet. Enable it only for an interconnection requirement. After a change, plan a restart of affected VMs so their launcher Pods pick up the new routes. If both the physical router and OVN advertise routes, verify which gateway the guest selects.
+
+## Create a VM in the console
+
+Choose either the console or the YAML procedure to create `web-01`. For this console example, the namespace uses the intended subnet by default.
+
+1. In **Container Platform**, select the project, cluster and namespace that use the prepared subnet. Open **Virtualization** > **Virtual Machines** > **Create Virtual Machine**.
+2. For example, name the VM `web-01` in namespace `demo`. Choose a Linux image with DHCP enabled and configure its compute resources and disks as described in [Creating Virtual Machines](../../virtual_machine/functions/create_virtual_machine.mdx).
+3. Under **Network**, change **Network Mode** from **Bridged** to **Network Binding**. Leave **IP Address** at **Dynamic (DHCP)** for this example. A fixed IP reserves an address for the Pod port. The guest still needs to configure that address.
+4. Click **Create** and wait for **Running**. Open the VM details and check **Network Mode** on the primary row of **Virtual Network Card**. It should show **Network Binding**.
+
+For a VM pool, choose **Network Binding** in the pool's VM template. Each replica uses the binding stored in the template.
+
+## Create a VM with YAML
+
+In the [complete VM example](../../virtual_machine/functions/create_virtual_machine.mdx#using-the-api), replace the primary interface's `masquerade: {}` with the `binding` below before creating the VM. Keep the other devices, disks and volumes. This example selects `vm-overlay` explicitly. For Underlay, change `vm-overlay` to your VLAN subnet name, such as `vm-vlan`. Omit the `ovn.kubernetes.io/logical_switch` annotation to use the namespace selection.
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        ovn.kubernetes.io/logical_switch: vm-overlay
     spec:
-      enableDHCP: true
-      enableIPv6RA: true
-      u2oInterconnection: true
-    ```
+      domain:
+        devices:
+          interfaces:
+            - name: default
+              binding:
+                name: l2bridge
+      networks:
+        - name: default
+          pod: {}
+```
 
-### Create a Virtual Machine Using Network Binding Mode in the web console
+Merge the annotation into `spec.template.metadata` alongside any existing labels. The interface name must match the network with `pod: {}`. Here `default` identifies the pair within the VM. On a [multi-NIC VM](./vm_multi_nic.mdx), match by name even if an auxiliary card comes first. Keep only one mode on the primary interface and leave the auxiliary interfaces unchanged.
 
-    When creating a virtual machine, select **Network Binding** as the network mode.
-    
-### Access the Virtual Machine via VNC and Configure the Network Interface
+For a `VirtualMachinePool`, place the network and interface settings under `spec.virtualMachineTemplate.spec.template.spec`.
 
-    For CentOS systems, edit the `/etc/sysconfig/network-scripts/ifcfg-enp1s0` file and add the following configuration:
-    
-    ```bash
-    IPV6INIT=yes
-    DHCPV6C=yes
-    IPV6_AUTOCONF=yes
-    ```
-    
-    restart network
-    
-    ```bash
-    systemctl restart network
-    ```
+**Upgraded clusters** can have VMs and pools that still reference `managedtap`. The update form preserves the plugin name. Before restarting a VM or scaling a pool, verify that each referenced plugin remains registered. Both `managedtap` and `l2bridge` use the `managedTap` attachment type. Use the exact plugin name in `binding.name`.
 
-### Configure IPv6 Default Route
+## Verify addresses and routes
 
-    If the switch is configured to send Router Advertisement (RA) messages, manual route configuration is not required. The default route can be automatically learned through RA messages from the switch.
-    
-    ```bash
-    ip r r default via <subnet-v6-gateway>
-    ```
+Check the saved binding and the running instance. Replace `demo`, `web-01` and `default` if your namespace, VM or Pod network has a different name.
 
-</Steps>
+```bash
+kubectl -n demo get vm web-01 \
+  -o jsonpath='{.spec.template.spec.domain.devices.interfaces[?(@.name=="default")].binding.name}{"\n"}'
+kubectl -n demo get vmi web-01 \
+  -o jsonpath='{.status.interfaces[?(@.name=="default")].ipAddresses}{"\n"}'
+```
+
+The first command should print `l2bridge` for the example VM. To confirm which subnet Kube-OVN actually used, inspect the running `virt-launcher` Pod. For `web-01` with its default hostname, run the following command.
+
+```bash
+kubectl -n demo get pods -l vm.kubevirt.io/name=web-01 \
+  -o custom-columns='POD:.metadata.name,SUBNET:.metadata.annotations.ovn\.kubernetes\.io/logical_switch,IP:.metadata.annotations.ovn\.kubernetes\.io/ip_address'
+```
+
+Check that `SUBNET` matches the intended Overlay or Underlay subnet and compare `IP` with the guest's addresses. The addresses reported by the instance do not prove that the guest has a working route. Open the guest console and run these commands on Linux. Replace `2001:db8:2::20` with a reachable IPv6 peer on the network you want to test.
+
+```bash
+ip -br address
+ip -4 route
+ip -6 route
+ip -6 route get 2001:db8:2::20
+```
+
+On Overlay, test a peer on a routed subnet. On Underlay, test the VLAN gateway and a peer on the same VLAN before testing a remote network. Check that traffic uses the expected interface and next hop.
+
+| Symptom | What to check |
+| --- | --- |
+| The guest has only a link-local IPv6 address (`fe80::/10`). | Check the subnet's IPv6 range, the DHCP service on the port and the guest's DHCPv6 client. Some clients wait for an RA before requesting an address. |
+| The guest has an address but reports `Network is unreachable`. | Check the route to the destination. Verify the RA source for the selected topology or configure persistent routes in the guest. |
+| The VM fails to start after an upgrade. | Compare the primary interface's `binding.name` with the cluster's registered plugin names. A registration for `l2bridge` does not satisfy a template that names `managedtap`. |
