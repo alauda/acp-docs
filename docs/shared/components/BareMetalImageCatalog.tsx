@@ -49,8 +49,8 @@ interface BareMetalImages {
   installsSystemUri: boolean
 }
 
-// Bare Metal supports Alauda OS M55 on amd64 and Alauda OS KU on amd64 and
-// arm64; the OS select offers the variants listed here. One archive holds both
+// Bare Metal supports Alauda OS M55 on amd64 and Alauda OS KO and KU on amd64
+// and arm64; the OS select offers the variants listed here. One archive holds both
 // images of one OS and architecture, tagged with the archive file name
 // without `.tar`.
 const BARE_METAL_IMAGES: Partial<Record<string, BareMetalImages>> = {
@@ -60,6 +60,14 @@ const BARE_METAL_IMAGES: Partial<Record<string, BareMetalImages>> = {
     rootRepository: 'baremetal-base-image',
     architectures: ['amd64'],
     installsSystemUri: false,
+  },
+  ko: {
+    osId: 'alaudaos.k.25',
+    isoRepository: 'kubeos-iso',
+    rootRepository: 'kubeos-rootfs',
+    architectures: ['amd64', 'arm64'],
+    osType: 'alaudaos-k',
+    installsSystemUri: true,
   },
   ku: {
     osId: 'alaudaos.k.25',
@@ -389,14 +397,14 @@ const placeholderNote = (
     <p>Take the Kubernetes version and the etcd tag of each ACP version from Version Mapping.</p>
     <p>
       <code>{'<os-image-key>'}</code> is the Kubernetes version itself for Alauda OS M55, whose hosts use{' '}
-      <code>amd64</code>, and <code>{'<kubernetes-version>_<arch>_alaudaos.k.25'}</code> for Alauda OS KU,
+      <code>amd64</code>, and <code>{'<kubernetes-version>_<arch>_alaudaos.k.25'}</code> for Alauda OS KO and KU,
       where <code>{'<arch>'}</code> is <code>amd64</code> or <code>arm64</code>. For an Alauda OS KU cluster
       whose hosts use both architectures, add an OS image key for each architecture, with the tag of the
       image of that architecture.
     </p>
     <p>
       <code>{'<os-image-repository>'}</code> is <code>tkestack/baremetal-base-image</code> for Alauda OS M55
-      and <code>tkestack/kubeos-rootfs</code> for Alauda OS KU.
+      and <code>tkestack/kubeos-rootfs</code> for Alauda OS KO and KU.
     </p>
   </>
 )
@@ -407,8 +415,8 @@ const pushPlaceholderNote = (
     <p>
       <code>{'<iso-repository>'}</code> and <code>{'<root-repository>'}</code> are{' '}
       <code>baremetal-base-image-iso</code> and <code>baremetal-base-image</code> for Alauda OS M55, and{' '}
-      <code>kubeos-iso</code> and <code>kubeos-rootfs</code> for Alauda OS KU. Alauda OS M55 is available for{' '}
-      <code>amd64</code>; Alauda OS KU for <code>amd64</code> and <code>arm64</code>, with one archive per
+      <code>kubeos-iso</code> and <code>kubeos-rootfs</code> for Alauda OS KO and KU. Alauda OS M55 is available for{' '}
+      <code>amd64</code>; Alauda OS KO and KU for <code>amd64</code> and <code>arm64</code>, with one archive per
       architecture.
     </p>
     <p>{tagHintText}</p>
@@ -830,7 +838,7 @@ function UpgradePathForm() {
 const installValuesPlaceholder = [
   'provider:',
   '  baremetal:',
-  '    osType: alaudaos-k       # Alauda OS KU only',
+  '    osType: alaudaos-k       # Alauda OS KO and KU only',
   '    architecture: arm64      # arm64 only',
   '    isoImageTag: <os-image-tag>',
   '    rootImageTag: <os-image-tag>',
