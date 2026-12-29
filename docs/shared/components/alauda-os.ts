@@ -31,7 +31,7 @@ export interface OsVariant {
 
 export const OS_VARIANTS: readonly OsVariant[] = [
   { value: 'm55', label: 'Alauda OS M55', mixedArchitecture: false },
-  { value: 'ko', label: 'Alauda OS KO', mixedArchitecture: false },
+  { value: 'ko', label: 'Alauda OS KO', mixedArchitecture: true },
   { value: 'ku', label: 'Alauda OS KU', mixedArchitecture: true },
 ]
 

@@ -386,7 +386,7 @@ const catalogNotes = (
     </p>
     <p>
       Use one Alauda OS variant per cluster. Alauda OS M55 hosts use <code>amd64</code>. The hosts of an
-      Alauda OS KU cluster can mix <code>amd64</code> and <code>arm64</code>; add the keys of every
+      Alauda OS KO or KU cluster can mix <code>amd64</code> and <code>arm64</code>; add the keys of every
       architecture that its hosts use.
     </p>
   </>
@@ -398,7 +398,7 @@ const placeholderNote = (
     <p>
       <code>{'<os-image-key>'}</code> is the Kubernetes version itself for Alauda OS M55, whose hosts use{' '}
       <code>amd64</code>, and <code>{'<kubernetes-version>_<arch>_alaudaos.k.25'}</code> for Alauda OS KO and KU,
-      where <code>{'<arch>'}</code> is <code>amd64</code> or <code>arm64</code>. For an Alauda OS KU cluster
+      where <code>{'<arch>'}</code> is <code>amd64</code> or <code>arm64</code>. For an Alauda OS KO or KU cluster
       whose hosts use both architectures, add an OS image key for each architecture, with the tag of the
       image of that architecture.
     </p>
