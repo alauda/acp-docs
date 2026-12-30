@@ -10,49 +10,63 @@ Start in detection mode so you can review rule matches before enabling blocking.
 ## Prerequisites
 
 - Install a version of [Envoy Gateway Operator](../operators/envoy_gateway_operator.mdx) that includes the Coraza module in its Envoy data-plane image.
-- Identify the `EnvoyGatewayCtl` instance that manages your Gateway. Have a test HTTPRoute and a backend that returns `200` for the URL used in the test.
-- Have permission to edit the `EnvoyGatewayCtl`, inspect the instance configuration and Envoy Pods, and manage `EnvoyExtensionPolicy` resources in the target namespace.
+- Identify the Gateway you want to protect. Have a test HTTPRoute and a backend that returns `200` for the URL used in the test.
+- Have permission to edit the Gateway and its `EnvoyProxy`, inspect its Envoy Pods, and manage `EnvoyExtensionPolicy` resources in the target namespace.
 
 The Envoy data-plane image for the applicable Envoy Gateway Operator version contains both the Coraza module and the OWASP Core Rule Set (CRS).
 You don't need to install a separate Composer image or download rules to the cluster. After you install an Operator version that includes this
-image, registering the module makes it available to the managed data plane; a policy enables inspection for the selected traffic.
+image, register the module on the target `EnvoyProxy`. A policy then enables inspection for the selected traffic.
 
-## Register the module on the Envoy Gateway instance
+## Register the module on the target EnvoyProxy
 
-Merge the following fields into the existing `EnvoyGatewayCtl`. Keep any other module registrations and container environment variables.
+Check the Gateway's `spec.infrastructure.parametersRef`. Edit the referenced `EnvoyProxy` if it is dedicated to this Gateway. If the Gateway has no
+dedicated proxy configuration, create an `EnvoyProxy` in the Gateway's namespace and reference it from the Gateway. Do not edit a shared
+`EnvoyProxy` to enable WAF for a single Gateway.
+
+Merge the following fields into the dedicated `EnvoyProxy`. Keep existing settings, including the Envoy image, service settings, other modules,
+and environment variables. If `GODEBUG` already has a value, preserve its other comma-separated settings and set `cgocheck=0` only once.
 
 ```yaml
 spec:
-  config:
-    envoyGateway:
-      envoyProxy:
-        dynamicModules:
-          - name: composer
-            source:
-              type: Local
-              local:
-                path: /usr/local/lib/envoy/dynamic-modules/libcomposer.so
-            doNotClose: true
-        provider:
-          type: Kubernetes
-          kubernetes:
-            envoyDeployment:
-              container:
-                env:
-                  - name: GODEBUG
-                    value: cgocheck=0
+  dynamicModules:
+    - name: composer
+      source:
+        type: Local
+        local:
+          path: /usr/local/lib/envoy/dynamic-modules/libcomposer.so
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        container:
+          env:
+            - name: GODEBUG
+              value: cgocheck=0
 ```
 
-After saving the `EnvoyGatewayCtl`, allow the Operator to reconcile the instance. Set `INSTANCE_NAMESPACE` to the namespace of the
-`EnvoyGatewayCtl`, and set `GATEWAY_NAME` and `GATEWAY_NAMESPACE` to the name and namespace of the Gateway it manages. Check that the
-`envoy-gateway-config` ConfigMap lists `composer`, then find the Envoy data-plane Deployment:
+`GODEBUG=cgocheck=0` disables Go's runtime cgo pointer checks in this Envoy container. The shipped Composer module requires this setting to
+initialize its WAF filter with the supported Envoy image. Apply it only to proxies that use Composer.
+
+If you created a dedicated `EnvoyProxy`, merge the following reference into the existing Gateway. Replace `waf-proxy` with the name of your
+`EnvoyProxy`. A new `EnvoyProxy` replaces less-specific settings by default. To inherit settings, set `spec.mergeType: StrategicMerge` on the
+new `EnvoyProxy`, then check that its effective image and service settings are correct. Preserve the existing merge strategy when editing a proxy.
+
+```yaml
+spec:
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: waf-proxy
+```
+
+Set `GATEWAY_NAME` and `GATEWAY_NAMESPACE` to the target Gateway's name and namespace. Find its Envoy data-plane Deployment:
 
 ```bash
-kubectl -n "$INSTANCE_NAMESPACE" get configmap envoy-gateway-config -o yaml
 kubectl get deployments -A -l "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME,gateway.envoyproxy.io/owning-gateway-namespace=$GATEWAY_NAMESPACE"
 ```
 
-Set `PROXY_NAMESPACE` and `PROXY_DEPLOYMENT` from the second command. Wait for the `envoy` container in the Deployment's Pod template to show
+Set `PROXY_NAMESPACE` and `PROXY_DEPLOYMENT` from the output. Wait for the `envoy` container in the Deployment's Pod template to show
 `GODEBUG=cgocheck=0`, then wait for the rollout to finish:
 
 ```bash
@@ -62,16 +76,10 @@ kubectl -n "$PROXY_NAMESPACE" rollout status deployment/"$PROXY_DEPLOYMENT"
 Before attaching a WAF policy, check that the ready Envoy Pods use the Coraza-enabled image and have `GODEBUG=cgocheck=0` in the `envoy`
 container.
 
-If a Gateway references its own `EnvoyProxy` through `spec.infrastructure.parametersRef`, the referenced configuration replaces the instance
-defaults unless you set `spec.mergeType: StrategicMerge` on that `EnvoyProxy`. Set the merge strategy before attaching the WAF policy so that the
-proxy retains the module registration and environment variable while overriding individual settings. If the GatewayClass also references an
-`EnvoyProxy`, check the merge strategy on that resource as well. If you use replacement, include the module registration, environment variable,
-and Coraza-enabled image in the effective proxy configuration.
-
 ## Enable detection for a route
 
 Save the following as `coraza-waf.yaml`. Replace `demo` and `example` with the namespace and name of your test HTTPRoute. The example loads the
-OWASP Core Rule Set (CRS) and adds a temporary rule that matches a test request header.
+default bundled OWASP Core Rule Set (CRS) and adds a temporary rule that matches a test request header. It disables response body inspection.
 
 ```yaml
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -123,7 +131,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' -H "Host: $HOST" -H 'X-ACP-WAF-Test: b
 kubectl -n "$PROXY_NAMESPACE" logs "$PROXY_POD" -c envoy | grep 'ACP WAF smoke test'
 ```
 
-In `DetectionOnly` mode, both requests return `200`, and the marked request produces a rule-match log. If the proxy has multiple replicas,
+In `DetectionOnly` mode, both requests return `200`, and the marked request produces a rule-match log. Check the Envoy logs for
+`using OWASP CRS <version>` to confirm that the bundled rules loaded. If the proxy has multiple replicas,
 check the other replicas' logs for the request. After reviewing rule matches, change the directive to `SecRuleEngine On` and reapply the policy.
 Repeat the test. The ordinary request should still return `200`, and the marked request should return `403`.
 
@@ -143,7 +152,6 @@ Existing Ingress WAF settings don't attach a policy to the new route. Review cus
 - If the route returns `500` and the policy reports that `composer` is missing from the EnvoyProxy allowlist, check the effective
   `EnvoyProxy` configuration and the merge strategy of any Gateway or GatewayClass references. After correcting the proxy configuration,
   wait for the data-plane rollout and verify traffic again.
-- If the Envoy container reports an error loading the module, verify the running image and module path, and check that the Envoy Gateway
-  instance is using the updated configuration.
+- If the Envoy container reports an error loading the module, verify the running image, module path, and `GODEBUG` setting on the target proxy.
 - If a Gateway-wide rule does not apply to one route, check whether that route has an extension policy and whether its merge settings
   preserve the Gateway policy.
